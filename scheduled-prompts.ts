@@ -1,7 +1,7 @@
 import { setTimeout as setDeadline } from "node:timers";
 /**
  * pi-scheduled-prompts — 定时向「当前 pi 会话」注入 prompt，或定时新开一个 pi 会话执行 prompt。
- * https://github.com/hljhljhlj/pi-scheduled-prompts
+ * https://github.com/xiaolikt/pi-scheduled-prompts
  *
  * 用 /sched help 查看全部用法：
  *   /sched add 15m -- 检查一下构建状态        # 每 15 分钟把 prompt 注入本会话
@@ -60,7 +60,16 @@ function summarize(text: string, len = 24): string {
 
 export default function (pi: ExtensionAPI) {
 	const schedules = new Map<string, Sched>();
-	const scope = (id: string) => id.startsWith("b") ? globalScope : liveCtx!.sessionManager.getSessionId();
+	// Short IDs are local to a branch. Keep the mapping for tombstones so
+	// /sched logs can still read a removed task's records.
+	const identities = new Map<string, string>();
+	function scope(id: string) {
+		if (id.startsWith("b")) return globalScope;
+		const session = liveCtx!.sessionManager.getSessionId();
+		const key = identities.get(id);
+		return key ? session + "/" + key : session;
+	}
+	const blockedUntil = new WeakMap<Sched, number>();
 	const tokens = new WeakMap<Sched, string>();
 	const deadlines = new Map<string, ReturnType<typeof setTimeout>>();
 	let remote: string | undefined;
@@ -117,23 +126,53 @@ export default function (pi: ExtensionAPI) {
 		pendingPersist = false;
 	}
 
+	// A legacy task had no UUID. Find independent creation entries with
+	// the same display ID, ignoring later updates to an inherited task.
+	function legacyConflicts(ctx: ExtensionContext) {
+		const conflicts = new Set<string>();
+		const seen = new Set<string>();
+		const entries = ctx.sessionManager.getEntries?.() ?? [];
+		const byId = new Map(entries.map(e => [e.id, e]));
+		for (const entry of entries) {
+			if (entry.type !== "custom" || entry.customType !== ENTRY) continue;
+			const data = entry.data as Partial<Sched> | undefined;
+			if (!data?.id || data.uid || data.removed || conflicts.has(data.id)) continue;
+			let parent = entry.parentId;
+			while (parent) {
+				const e = byId.get(parent);
+				if (!e) break;
+				if (e.type === "custom" && e.customType === ENTRY &&
+					(e.data as Partial<Sched> | undefined)?.id === data.id) break;
+				parent = e.parentId;
+			}
+			if (parent) continue;
+			if (seen.has(data.id)) conflicts.add(data.id);
+			seen.add(data.id);
+		}
+		return conflicts;
+	}
+
 	function reconstruct(ctx: ExtensionContext) {
 		schedules.clear();
 		running.clear();
 		resetInjections();
 		pendingPersist = false;
+		identities.clear();
+		const conflicts = legacyConflicts(ctx);
 		let maxN = 0;
 		for (const raw of ctx.sessionManager.getBranch()) {
 			const e = raw as { type?: string; customType?: string; data?: Partial<Sched> };
 			if (e.type !== "custom" || e.customType !== ENTRY || !e.data) continue;
 			const d = e.data;
 			if (!d.id || !/^s\d+$/.test(d.id)) continue;
+			if (d.uid) identities.set(d.id, d.uid);
+			else if (conflicts.has(d.id) && !identities.has(d.id)) identities.set(d.id, "legacy-" + raw.id);
 			if (d.removed) {
 				schedules.delete(d.id);
 				continue;
 			}
 			const s: Sched = {
-				id: d.id,
+				id: d.id, uid: identities.get(d.id),
 				spec: d.spec ?? "",
 				prompt: d.prompt ?? "",
 				mode: d.mode === "spawn" ? "spawn" : "inject",
@@ -256,7 +295,8 @@ export default function (pi: ExtensionAPI) {
 		s.tab = undefined;
 		if (automatic && s.paused) return;
 		const session = liveCtx!.sessionManager.getSessionId().replace(/[^a-zA-Z0-9_-]/g, "_");
-		const logPath = join(homedir(), ".pi", "agent", `scheduled-spawn-${session}-${s.id}.log`);
+		const suffix = s.uid ? "-" + s.uid.replace(/[^a-zA-Z0-9_-]/g, "_") : "";
+		const logPath = join(homedir(), ".pi", "agent", `scheduled-spawn-${session}-${s.id}${suffix}.log`);
 		const result = await runPi(s, token, logPath, pid => {
 			s.pid = pid;
 			s.lastFiredAt = Date.now();
@@ -271,9 +311,9 @@ export default function (pi: ExtensionAPI) {
 		else fail(s, result, retry && result.startsWith("启动失败"));
 	}
 
-	function dispatch(s: Sched, automatic: boolean, retry: boolean, due: number | null = null) {
+	function dispatch(s: Sched, automatic: boolean, retry: boolean, claimedToken?: string) {
 		if (running.has(s) || injections.has(s)) return;
-		const token = claim(scope(s.id), s.id, due, s.timeoutSeconds ?? 0, s);
+		const token = claimedToken ?? claim(scope(s.id), s.id, null, s.timeoutSeconds ?? 0, s);
 		if (!token) {
 			if (!automatic) throw new Error("任务正在执行或已由其他进程处理");
 			return;
@@ -380,41 +420,54 @@ export default function (pi: ExtensionAPI) {
 		let delay = STATUS_MS;
 		const now = Date.now();
 		for (const s of schedules.values()) {
-			if (!s.paused && s.nextAt != null) delay = Math.min(delay, (s.retryAt ?? s.nextAt) - now);
+			if (!s.paused && s.nextAt != null) {
+				const due = Math.max(blockedUntil.get(s) ?? 0, s.retryAt ?? s.nextAt);
+				delay = Math.min(delay, due - now);
+			}
 		}
 		timer = setTimeout(tick, Math.max(1, delay));
 	}
 
+	function tickTask(s: Sched, now: number) {
+		if ((blockedUntil.get(s) ?? 0) > now) return;
+		const item = injections.get(s);
+		if (item && !item.started && now - item.sent >= 60_000 && liveCtx?.isIdle() && !liveCtx.hasPendingMessages()) {
+			fail(s, "未收到注入确认");
+			injections.delete(s);
+		}
+		if (s.paused || s.nextAt == null) return;
+		const regular = now >= s.nextAt;
+		const due = regular ? s.nextAt : s.retryAt;
+		if (due == null || now < due) return;
+		const next = regular ? computeNext(s, now) : s.nextAt;
+		const stale = now - due > CATCH_UP_MS;
+		const busy = running.has(s) || injections.has(s);
+		// Keep both cursors intact on failed writes. A committed claim is
+		// the point after which blindly submitting again would be unsafe.
+		const token = busy ? undefined : claim(scope(s.id), s.id, due, stale ? 0 : s.timeoutSeconds ?? 0, stale ? undefined : s);
+		if (stale && token) finish(token, "已跳过过期触发");
+		s.retryAt = undefined;
+		s.nextAt = next;
+		if (stale) record(s, "已跳过过期触发");
+		else if (token) dispatch(s, true, regular, token);
+		else if (next == null) persist(s);
+	}
+
 	function tick() {
-		const now = Date.now();
-		for (const [s, item] of injections) {
-			if (!item.started && now - item.sent >= 60_000 && liveCtx?.isIdle() && !liveCtx.hasPendingMessages()) {
-				injections.delete(s);
-				fail(s, "未收到注入确认");
+		try {
+			const now = Date.now();
+			for (const s of schedules.values()) {
+				try {
+					tickTask(s, now);
+				} catch (err) {
+					blockedUntil.set(s, Date.now() + STATUS_MS);
+					notify(`${s.id} 调度异常，5 秒后重新检查: ${String(err)}`, "error");
+				}
 			}
+			updateStatus();
+		} finally {
+			arm();
 		}
-		for (const s of schedules.values()) {
-			if (s.paused || s.nextAt == null) continue;
-			const regular = now >= s.nextAt;
-			const due = regular ? s.nextAt : s.retryAt;
-			if (due == null || now < due) continue;
-			s.retryAt = undefined;
-			if (regular) s.nextAt = computeNext(s, now);
-			if (now - due > CATCH_UP_MS) {
-				const skipped = claim(scope(s.id), s.id, due, 0);
-				if (skipped) finish(skipped, "已跳过过期触发");
-				record(s, "已跳过过期触发");
-				continue;
-			}
-			// 正在执行的任务不追加每个跳过周期的快照，完成时一并保存最新时间。
-			if (running.has(s) || injections.has(s)) {
-				if (s.nextAt == null) persist(s);
-				continue;
-			}
-			dispatch(s, true, regular, due);
-		}
-		updateStatus();
-		arm();
 	}
 
 	// ---------- 命令 ----------
@@ -532,7 +585,9 @@ export default function (pi: ExtensionAPI) {
 		};
 		s.nextAt = computeNext(s, createdAt);
 		if (mode === "background") { commitJob(s); return s; }
+		s.uid = randomUUID();
 		persist(s);
+		identities.set(s.id, s.uid);
 		counter++;
 		schedules.set(s.id, s);
 		updateStatus();
@@ -540,45 +595,57 @@ export default function (pi: ExtensionAPI) {
 		return s;
 	}
 
+	function changeState(s: Sched, action: "resume" | "pause" | "rm") {
+		const draft = { ...s };
+		if (action === "resume") {
+			validateVerification(draft.verify);
+			const now = Date.now();
+			draft.parsed = parseSpec(draft.spec);
+			if (draft.parsed?.kind === "once" && draft.parsed.at <= now) throw new Error("一次性时间已过");
+			const next = computeNext(draft, now);
+			if (draft.nextAt == null || draft.nextAt < now) draft.nextAt = next;
+		}
+		if (action === "rm") draft.removed = true;
+		else {
+			draft.retryAt = undefined;
+			draft.paused = action === "pause";
+		}
+		if (draft.mode === "background") commitJob(draft);
+		else {
+			persist(draft);
+			Object.assign(s, draft);
+			if (s.removed) schedules.delete(s.id);
+		}
+	}
+
 	function manage(action: "run" | "pause" | "resume" | "rm", id: string) {
-		const one = findTask(id);
-		const hits = id === "all" && (action === "pause" || action === "resume")
-			? [...schedules.values()].filter(s => s.nextAt != null) : one ? [one] : [];
-		if (!hits.length) throw new Error(`找不到 ${id || "(缺 id)"}，用 /sched list 查看`);
-		const now = Date.now();
-		const changes = hits.map(s => {
-			if (action !== "resume") return s.nextAt;
-			const parsed = parseSpec(s.spec);
-			if (parsed?.kind === "once" && parsed.at <= now) throw new Error(`${s.id} 一次性时间已过`);
-			const next = computeNext(s, now);
-			return s.nextAt == null || s.nextAt < now ? next : s.nextAt;
-		});
-		for (const [i, s] of hits.entries()) {
-			if (action === "run" && s.mode === "background") {
-				if (s.manual || history(globalScope, id, 1)[0]?.ended === null) throw new Error("任务已提交");
-				s.manual = true;
-				commitJob(s);
-				continue;
+		const bulk = id === "all" && (action === "pause" || action === "resume");
+		const hits = bulk ? [...schedules.values()].filter(s => s.nextAt != null && s.paused !== (action === "pause"))
+			: [findTask(id)].filter((s): s is Sched => !!s);
+		if (!hits.length && !bulk) throw new Error(`找不到 ${id || "(缺 id)"}，用 /sched list 查看`);
+		const changed: string[] = [];
+		const skipped: string[] = [];
+		for (const s of hits) {
+			try {
+				if (action !== "run") changeState(s, action);
+				else if (s.mode === "background") {
+					if (s.manual || history(globalScope, id, 1)[0]?.ended === null) throw new Error("任务已提交");
+					commitJob({ ...s, manual: true });
+				} else {
+					if (running.has(s) || injections.has(s)) throw new Error(`${s.id} 正在执行，本次跳过`);
+					dispatch(s, false, false);
+				}
+				changed.push(s.id);
+			} catch (err) {
+				if (!bulk) throw err;
+				skipped.push(`${s.id} ${err instanceof Error ? err.message : String(err)}`);
 			}
-			if (action === "run") {
-				if (running.has(s) || injections.has(s)) throw new Error(`${s.id} 正在执行，本次跳过`);
-				dispatch(s, false, false);
-				continue;
-			}
-			if (action === "rm") {
-				s.removed = true;
-				schedules.delete(s.id);
-			} else {
-				s.nextAt = changes[i];
-				s.retryAt = undefined;
-				s.paused = action === "pause";
-			}
-			if (s.mode === "background") commitJob(s); else persist(s);
 		}
 		updateStatus();
 		arm();
 		const label = { run: "已请求立即执行，结果请查看任务状态", pause: "已暂停", resume: "已恢复", rm: "已删除" };
-		return `${label[action]}: ${hits.map(s => s.id).join(", ")}`;
+		const summary = changed.length ? `${label[action]}: ${changed.join(", ")}` : "没有需要更改的任务";
+		return skipped.length ? summary + "；跳过: " + skipped.join(", ") : summary;
 	}
 
 	function describe(s: Sched) {

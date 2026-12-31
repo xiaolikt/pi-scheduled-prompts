@@ -12,6 +12,7 @@ interface CronSets {
 export type Parsed = { kind: "once"; at: number } | { kind: "interval"; ms: number } | { kind: "cron"; sets: CronSets } | null;
 
 export interface Sched {
+	uid?: string;
 	verify?: Verification;
 	timeoutSeconds?: number;
 	id: string;

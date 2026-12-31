@@ -134,7 +134,7 @@ test("headless exit, logs and descriptors", {skip:process.platform !== "linux"},
 		assert.match(h.last().result, /退出 7/);
 	}
 	assert.ok(fds() <= before + 1);
-	assert.deepEqual(readdirSync(join(dir, ".pi/agent")), ["scheduled-spawn-" + h.ctx.sessionManager.getSessionId() + "-s1.log"]);
+	assert.deepEqual(readdirSync(join(dir, ".pi/agent")), ["scheduled-spawn-" + h.ctx.sessionManager.getSessionId() + "-s1-" + h.last().uid + ".log"]);
 });
 
 test("pause cancels retry and invalid saved cron remains paused", async t => {
@@ -449,4 +449,95 @@ wait
 		if (pid) process.kill(pid,"SIGKILL");
 		finish(token,"test complete");
 	}
+});
+
+test("sibling branches with the same short ID have independent runs and history", async t => {
+	const h = await setup(t);
+	await h.command("add 10 7 * * * -- A");
+	const a = h.entries.pop();
+	await h.events.session_tree({},h.ctx);
+	await h.command("add 10 7 * * * -- B");
+	const b = h.entries.pop();
+	assert.equal(a.data.id,b.data.id);
+	assert.notEqual(a.data.uid,b.data.uid);
+	const due = a.data.nextAt - h.start;
+	h.entries.push(a);
+	await h.events.session_tree({},h.ctx);
+	h.at(due);
+	h.events.message_start({message:{role:"user",content:h.sent[0]}});
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+	h.at(due+5000);
+	h.entries.splice(0,h.entries.length,b);
+	await h.events.session_tree({},h.ctx);
+	assert.deepEqual(h.sent.map(v=>v.slice(-1)),["A","B"]);
+	assert.equal((await h.tool("logs",{id:"s1"})).runs.length,1);
+	h.events.message_start({message:{role:"user",content:h.sent[1]}});
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"error"}]});
+	await h.events.session_start({},h.ctx);
+	assert.match((await h.tool("logs",{id:"s1"})).runs[0].status,/失败/);
+	h.entries.splice(0,h.entries.length,a);
+	await h.events.session_tree({},h.ctx);
+	assert.equal(h.sent.length,2);
+	assert.match((await h.tool("logs",{id:"s1"})).runs[0].status,/完成/);
+});
+
+test("legacy history is retained only for unambiguous IDs", async t => {
+	const h = await setup(t);
+	const {claim,finish}=await import("./ledger.ts");
+	await h.command("add 1m -- old");
+	const a=h.entries[0];
+	delete a.data.uid;
+	a.id="a"; a.parentId=null;
+	const update={...a,id:"update",parentId:"a"};
+	h.entries.push(update);
+	const all=[a,update];
+	h.ctx.sessionManager.getEntries=()=>all;
+	const token=claim(h.ctx.sessionManager.getSessionId(),"s1",null,0);
+	finish(token,"legacy result");
+	await h.events.session_tree({},h.ctx);
+	assert.equal((await h.tool("logs",{id:"s1"})).runs[0].status,"legacy result");
+	all.push({...a,id:"b",data:{...a.data,prompt:"sibling"}});
+	await h.events.session_tree({},h.ctx);
+	assert.equal((await h.tool("logs",{id:"s1"})).runs.length,0);
+	await h.command("run s1");
+	h.events.message_start({message:{role:"user",content:h.sent[0]}});
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+	h.entries.splice(0,h.entries.length,all[2]);
+	await h.events.session_tree({},h.ctx);
+	assert.equal((await h.tool("logs",{id:"s1"})).runs.length,0);
+});
+
+test("a failed session claim leaves the cursor intact and other tasks keep running",async t=>{
+	const h=await setup(t);
+	const {db}=await import("./ledger.ts");
+	await h.tool("create",{spec:new Date(h.start+60000).toISOString(),prompt:"first"});
+	await h.command("add 1m -- second");
+	db.exec("CREATE TEMP TRIGGER fault BEFORE INSERT ON runs WHEN NEW.task='s1' BEGIN SELECT RAISE(ABORT,'write failure'); END");
+	try {
+		h.at(60000);
+		assert.equal(h.sent.length,1);
+		assert.match(h.sent[0],/second/);
+		assert.equal(h.delay(),5000);
+		assert.equal((await h.tool("list")).tasks[0].nextAt,new Date(h.start+60000).toISOString());
+		assert.ok(h.notices.some(n=>n.includes("write failure")));
+	} finally {db.exec("DROP TRIGGER fault");}
+	h.at(65000);
+	assert.equal(h.sent.length,2);
+	assert.match(h.sent[1],/first/);
+	assert.equal((await h.tool("logs",{id:"s1"})).runs[0].due,new Date(h.start+60000).toISOString());
+});
+
+test("resume all skips expired tasks and restores valid ones", async t=>{
+	const h=await setup(t);
+	await h.tool("create",{spec:new Date(h.start+10000).toISOString(),prompt:"expired"});
+	await h.command("add 1m -- regular");
+	await h.command("pause all");
+	h.at(20000);
+	const {message}=await h.tool("manage",{action:"resume",id:"all"});
+	assert.match(message,/已恢复: s2/);
+	assert.match(message,/s1 一次性时间已过/);
+	assert.deepEqual((await h.tool("list")).tasks.map(s=>s.paused),[true,false]);
+	h.at(60000);
+	assert.equal(h.sent.length,1);
+	assert.match(h.sent[0],/regular/);
 });
