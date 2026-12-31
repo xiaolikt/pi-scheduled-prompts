@@ -1,18 +1,43 @@
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { assess, root, db, claim, finish, progress } from "./ledger.ts";
+import { assess, root, db, claim, finish, progress, beginExecution, flushResults } from "./ledger.ts";
 import { computeNext, type Sched } from "./schedule.ts";
 
 export const globalScope = "background";
-export function jobs(): Sched[] {
-	return db.prepare("SELECT data FROM jobs").all().map(row => JSON.parse(String(row.data)));
+// An enumerable symbol survives object spread without entering JSON or tool responses.
+const original = Symbol("original job row");
+type Job = Sched & { [original]?: string };
+export function jobs(): Job[] {
+	return db.prepare("SELECT data FROM jobs").all().map(row => {
+		const raw = String(row.data);
+		return { ...JSON.parse(raw), [original]: raw };
+	});
 }
-export function saveJob(job: Sched) {
+
+export function saveJob(job: Job) {
+	const previous = job[original];
 	const { parsed, ...data } = job;
-	if (job.removed) db.prepare("DELETE FROM jobs WHERE id=?").run(job.id);
-	else db.prepare("INSERT OR REPLACE INTO jobs VALUES(?,?)").run(job.id, JSON.stringify(data));
+	const next = JSON.stringify({ ...data, revision: randomUUID() });
+	const conflict = () => new Error("后台任务已被修改或删除，请刷新任务列表后重试");
+	if (previous === undefined) {
+		if (job.removed || "revision" in job || !db.prepare("INSERT INTO jobs VALUES(?,?) ON CONFLICT DO NOTHING").run(job.id, next).changes)
+			throw conflict();
+	} else {
+		const result = job.removed
+			? db.prepare("DELETE FROM jobs WHERE id=? AND data=?").run(job.id, previous)
+			: db.prepare("UPDATE jobs SET data=? WHERE id=? AND data=?").run(next, job.id, previous);
+		if (!result.changes) throw conflict();
+	}
+	job[original] = next;
+	// A failed service launch must not undo a concurrent edit or worker claim.
+	return () => {
+		if (job.removed) return;
+		if (previous === undefined) db.prepare("DELETE FROM jobs WHERE id=? AND data=?").run(job.id, next);
+		else db.prepare("UPDATE jobs SET data=? WHERE id=? AND data=?").run(previous, job.id, next);
+	};
 }
 export function startWorker(id: string) {
 	const unit = "pi-schedule-" + id;
@@ -26,6 +51,9 @@ export function startWorker(id: string) {
 	if (r.status !== 0) throw new Error(r.error?.message || r.stderr || "无法启动用户服务");
 }
 export function runPi(job: Sched, token: string, path = join(root, token + ".log"), onStart?: (pid: number) => void) {
+	// Background workers snapshot in the claim transaction. A spawn fallback
+	// can spend time waiting for Herdr before launching the actual process.
+	if (job.mode !== "background") beginExecution(token, "后台启动中");
 	const fd = openSync(path, "a", 0o600);
 	let child: ReturnType<typeof spawn>;
 	try {
@@ -74,6 +102,10 @@ export function runPi(job: Sched, token: string, path = join(root, token + ".log
 }
 export async function worker(id: string) {
 	while (true) {
+		if (!flushResults()) {
+			await new Promise(resolve => setTimeout(resolve, 5000));
+			continue;
+		}
 		const row = db.prepare("SELECT data FROM jobs WHERE id=?").get(id);
 		if (!row) return;
 		const job: Sched = JSON.parse(String(row.data));

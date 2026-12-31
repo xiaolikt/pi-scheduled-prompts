@@ -246,7 +246,7 @@ test("two processes cannot claim the same occurrence or overlap", async () => {
 });
 
 test("isolated worker times out and preserves result", {skip:process.platform !== "linux"}, async () => {
-	const {saveJob, worker} = await import("./background.ts");
+	const {saveJob, jobs, worker} = await import("./background.ts");
 	const {history,root} = await import("./ledger.ts");
 	const old = process.env.PATH;
 	writeFileSync(join(root,"pi"),"#!/bin/sh\nexec /bin/sleep 30\n",{mode:0o700});
@@ -258,7 +258,7 @@ test("isolated worker times out and preserves result", {skip:process.platform !=
 		assert.equal(history("background","btest")[0].status,"执行超时");
 	} finally {
 		process.env.PATH=old;
-		saveJob({id:"btest",removed:true});
+		saveJob({...jobs().find(j=>j.id==="btest"),removed:true});
 	}
 });
 
@@ -328,7 +328,7 @@ test("independent checker exit status and append-only evidence", async () => {
 
 test("boot restore selects only runnable jobs and closes prior boot runs",async () => {
 	const {restore}=await import("./restore.ts");
-	const {saveJob}=await import("./background.ts");
+	const {saveJob,jobs}=await import("./background.ts");
 	const {db,claim,history,globalBoot}=await import("./ledger.ts");
 	for (const [id,paused,nextAt] of [["b1",false,123],["b2",true,123],["b3",false,null]]) saveJob({id,paused,nextAt});
 	const token=claim("background","b1",1,0);
@@ -337,7 +337,7 @@ test("boot restore selects only runnable jobs and closes prior boot runs",async 
 	restore(id=>restored.push(id));
 	assert.deepEqual(restored,["b1"]);
 	if(globalBoot) assert.match(history("background","b1")[0].status,/系统重启/);
-	for(const id of ["b1","b2","b3"]) saveJob({id,removed:true});
+	for(const id of ["b1","b2","b3"]) saveJob({...jobs().find(j=>j.id===id),removed:true});
 });
 
 test("run and evidence write errors roll back the cursor; restart executes once", async () => {
@@ -365,13 +365,13 @@ test("run and evidence write errors roll back the cursor; restart executes once"
 		assert.equal(history("background",id).length,1);
 	} finally {
 		process.env.PATH=previousPath;
-		saveJob({id,removed:true});
+		saveJob({...jobs().find(j=>j.id===id),removed:true});
 	}
 });
 
 test("a busy task or stale worker cannot consume a pending one-shot",async () => {
 	const {claim, finish, db} = await import("./ledger.ts");
-	const {saveJob} = await import("./background.ts");
+	const {saveJob, jobs} = await import("./background.ts");
 	const id = "bbusy";
 	const get = () => db.prepare("SELECT data FROM jobs WHERE id=?").get(id).data;
 	saveJob({id,nextAt:123});
@@ -382,10 +382,10 @@ test("a busy task or stale worker cannot consume a pending one-shot",async () =>
 	assert.equal(claim("background",id,123,0,undefined,{previous,next}), undefined);
 	assert.equal(get(),previous);
 	finish(active,"done");
-	saveJob({id,nextAt:456});
+	saveJob({...jobs().find(j=>j.id===id),nextAt:456});
 	assert.equal(claim("background",id,123,0,undefined,{previous,next}), undefined);
 	assert.equal(JSON.parse(get()).nextAt,456);
-	saveJob({id,removed:true});
+	saveJob({...jobs().find(j=>j.id===id),removed:true});
 });
 
 test("metadata-only changes and identical rewrites never validate stale evidence", async () => {
@@ -540,4 +540,78 @@ test("resume all skips expired tasks and restores valid ones", async t=>{
 	h.at(60000);
 	assert.equal(h.sent.length,1);
 	assert.match(h.sent[0],/regular/);
+});
+
+test("temporary final-write failure retries only the result and preserves the next run", async t=>{
+	const h=await setup(t);
+	const {db}=await import("./ledger.ts");
+	await h.command("add 1m -- periodic");
+	h.at(60000);
+	h.events.message_start({message:{role:"user",content:h.sent[0]}});
+	db.exec("CREATE TEMP TRIGGER finish_fault BEFORE UPDATE OF ended ON runs BEGIN SELECT RAISE(ABORT,'temporary failure'); END");
+	try {
+		h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+		h.at(65000);
+		assert.equal(h.sent.length,1);
+		assert.equal((await h.tool("logs",{id:"s1"})).runs[0].ended,null);
+	} finally { db.exec("DROP TRIGGER finish_fault"); }
+	h.at(70000);
+	const [first]=(await h.tool("logs",{id:"s1"})).runs;
+	assert.equal(first.ended,new Date(h.start+60000).toISOString());
+	assert.match(first.status,/完成/);
+	assert.equal(h.sent.length,1);
+	h.at(120000);
+	assert.equal(h.sent.length,2);
+});
+
+test("queued work cannot accept evidence created before the user message starts",async t=>{
+	const h=await setup(t);
+	h.ctx.isIdle=()=>false;
+	const file=join(process.env.PI_SCHEDULE_DIR,"queued.log");
+	await h.tool("create",{spec:"1m",prompt:"queued",verify:{file,contains:"PASS"}});
+	h.at(60000);
+	writeFileSync(file,"PASS before execution");
+	h.at(65000);
+	h.events.message_start({message:{role:"user",content:h.sent[0]}});
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+	const [first]=(await h.tool("logs",{id:"s1"})).runs;
+	assert.equal(first.started,new Date(h.start+65000).toISOString());
+	assert.match(first.status,/验收失败/);
+	h.at(120000);
+	h.events.message_start({message:{role:"user",content:h.sent[1]}});
+	writeFileSync(file,"PASS during execution");
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+	assert.match((await h.tool("logs",{id:"s1"})).runs[0].status,/验收通过/);
+});
+
+test("Herdr refreshes the baseline in the receiving session", async t=>{
+	let text;
+	const h=await setup(t,{async exec(_,args){text=args.at(-1);return {code:0}}});
+	const file=join(process.env.PI_SCHEDULE_DIR,"before-herdr");
+	await h.tool("create",{mode:"spawn",spec:"1m",prompt:"check",verify:{file}});
+	h.at(60000);
+	await wait(5);
+	writeFileSync(file,"started by someone else");
+	h.events.message_start({message:{role:"user",content:text}});
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+	assert.match((await h.tool("logs",{id:"s1"})).runs[0].status,/验收失败/);
+});
+
+test("stale background edits, deletes and launch rollbacks cannot overwrite newer data",async ()=>{
+	const {saveJob,jobs}=await import("./background.ts");
+	const id="bconflict";
+	const read=()=>jobs().find(j=>j.id===id);
+	const rollbackCreate=saveJob({id,mode:"background",prompt:"initial",paused:true});
+	const old=read();
+	const rollbackUpdate=saveJob({...read(),prompt:"changed"});
+	assert.throws(()=>saveJob({...old,removed:true}),/已被修改或删除/);
+	assert.throws(()=>saveJob({...old,prompt:"stale"}),/已被修改或删除/);
+	saveJob({...read(),prompt:"latest"});
+	rollbackCreate();
+	rollbackUpdate();
+	assert.equal(read().prompt,"latest");
+	const stale=read();
+	saveJob({...read(),removed:true});
+	assert.throws(()=>saveJob({...stale,paused:false}),/已被修改或删除/);
+	assert.equal(read(),undefined);
 });

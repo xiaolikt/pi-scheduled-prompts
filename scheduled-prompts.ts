@@ -31,7 +31,7 @@ const ENTRY = "scheduled-prompt";
 import { parseSpec, computeNext, type Sched } from "./schedule.ts";
 export { parseSpec };
 import { validateVerification, type Verification } from "./verify.ts";
-import { assess, root, claim, db, finish, history, progress } from "./ledger.ts";
+import { assess, root, claim, finish, history, progress, beginExecution, flushResults } from "./ledger.ts";
 // ---------- 格式化 ----------
 
 function fmtRelative(ms: number): string {
@@ -281,8 +281,7 @@ export default function (pi: ExtensionAPI) {
 				record(s, "Herdr 已启动");
 				tokens.delete(s); // 接收方通过 token 确认开始及最终结果
 				setDeadline(() => {
-					db.prepare("UPDATE runs SET status=?,ended=? WHERE token=? AND status=? AND ended IS NULL")
-						.run("Herdr 未确认，结果未知", Date.now(), token, "等待 Herdr 确认");
+					finish(token, "Herdr 未确认，结果未知", "等待 Herdr 确认");
 				}, 60000)?.unref?.();
 				notify(`🚀 ${s.id}: 已在 Herdr 新标签页启动 pi`);
 				return;
@@ -350,20 +349,29 @@ export default function (pi: ExtensionAPI) {
 			message.content.map(c => c.type === "text" ? c.text : "").join("");
 		const marker = /^\[scheduled s\d+ run=([a-f0-9-]{36})\]/.exec(text);
 		if (marker && !remote) {
-			const row = db.prepare("UPDATE runs SET owner=?,status=? WHERE token=? AND status=? AND ended IS NULL RETURNING seconds")
-				.get(process.pid, "Herdr 执行中", marker[1], "等待 Herdr 确认");
-			if (row) {
-				remote = marker[1];
-				watch(remote, Number(row.seconds));
+			try {
+				const seconds = beginExecution(marker[1], "Herdr 执行中", "等待 Herdr 确认");
+				if (seconds != null) {
+					remote = marker[1];
+					watch(remote, seconds);
+				}
+			} catch (err) {
+				finish(marker[1], "无法记录 Herdr 开始，结果未知", "等待 Herdr 确认");
+				notify(String(err), "error");
 			}
 		}
 		for (const [s, item] of injections) {
-			if (item.text !== text) continue;
+			if (item.started || item.text !== text) continue;
 			item.started = true;
 			watch(tokens.get(s)!, s.timeoutSeconds);
 			s.lastFiredAt = Date.now();
-			progress(tokens.get(s)!, "执行中");
-			record(s, "执行中");
+			try {
+				beginExecution(tokens.get(s)!, "执行中");
+				record(s, "执行中");
+			} catch (err) {
+				// The message has already been accepted. Keep the lock through agent_end.
+				notify(`${s.id} 无法保存启动信息: ${String(err)}`, "error");
+			}
 		}
 	});
 
@@ -455,6 +463,7 @@ export default function (pi: ExtensionAPI) {
 
 	function tick() {
 		try {
+			flushResults();
 			const now = Date.now();
 			for (const s of schedules.values()) {
 				try {
@@ -494,12 +503,11 @@ export default function (pi: ExtensionAPI) {
 	function allTasks() { return [...schedules.values(), ...jobs()]; }
 	function findTask(id: string) { return schedules.get(id) ?? jobs().find(job => job.id === id); }
 	function commitJob(s: Sched) {
-		const old = jobs().find(job => job.id === s.id);
-		saveJob(s);
+		const rollback = saveJob(s);
 		try {
 			if (!s.removed && (s.manual || (!s.paused && s.nextAt != null))) startWorker(s.id);
 		} catch (err) {
-			saveJob(old ?? { ...s, removed: true });
+			rollback();
 			throw err;
 		}
 	}
@@ -840,6 +848,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async () => {
 		clearTimeout(timer);
+		flushResults();
 		schedules.clear();
 		running.clear();
 		resetInjections();
