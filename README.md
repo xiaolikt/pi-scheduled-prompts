@@ -1,6 +1,6 @@
 # pi-scheduled-prompts
 
-**English** · [简体中文](https://github.com/xiaolikt/pi-scheduled-prompts/blob/main/README.zh-CN.md)
+**English** · [简体中文](https://github.com/xiaolikt/pi-scheduled-prompts/blob/main/docs/zh-CN.md)
 
 Schedule prompts in Pi for a specific time, at regular intervals, or with cron. Continue the current conversation, start a fresh session, or run a background job after Pi exits.
 
