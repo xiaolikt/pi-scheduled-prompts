@@ -1,118 +1,111 @@
 # pi-scheduled-prompts
 
-⏰ pi 的定时任务扩展：把 prompt **定时注入到正在进行的 pi 会话**，或**定时新开一个 pi 会话**去执行。
+**English** · [简体中文](https://github.com/xiaolikt/pi-scheduled-prompts/blob/main/README.zh-CN.md)
 
-```text
-/sched add 15m -- 检查一下构建状态              # 每 15 分钟注入本会话
-/sched add "0 9 * * 1-5" -- 写每日晨报           # 工作日 9:00 注入（5 段 cron）
-/sched spawn "0 18 * * 5" -- 整理本周 changelog  # 周五 18:00 新开一个 pi 会话去跑
-```
+Schedule prompts in Pi for a specific time, at regular intervals, or with cron. Continue the current conversation, start a fresh session, or run a background job after Pi exits.
 
-## 为什么是 pi 扩展而不是外部调度器
+## Install
 
-往一个**进行中的对话**里插 prompt，只有 pi 进程自己能干净地做到（`sendUserMessage`）：
-正确进会话树、模型忙时自动排 followUp 队列、不打扰你正在输入的草稿。
-外部工具（herdr / tmux / 终端注入）只能往终端里打字，会和你正在编辑的文本冲突。
-
-关闭 Pi 后仍需执行的任务可以显式选择 `background`。它通过 Linux systemd 用户服务启动独立的 `pi --print`，不会继承当前对话。
-
-## 功能
-
-- **inject 模式**：到点把 prompt 作为真实 user 消息注入本会话；模型空闲立即执行，忙碌则排队（followUp）
-- **spawn 模式**：到点新开会话执行——优先在 [Herdr](https://herdr.dev) 开一个新标签页跑交互式 pi（`herdr-app do tab.new`），没有 Herdr 则后台 `pi --print` 落日志到 `~/.pi/agent/scheduled-spawn-<sessionId>-<id>-<uid>.log`
-- **spec**：`30s` / `15m` / `2h` / `1d` 间隔，或 5 段 cron（分 时 日 月 周，支持 `*` `*/n` `a-b` 列表，vixie 日/周语义）
-- **持久化**：任务存在会话文件里（custom entry，不进模型上下文），`/resume` 回来继续；错过 ≤2h 的触发自动补跑一次，更久的跳到下一次
-- **状态栏**：底部显示最近几个任务的倒计时
-- 需要 Node.js 22.19+，使用 Pi 提供的 typebox 和 pi-tui，以及 Node 内置 SQLite。安装时须保留同目录下全部 TypeScript 文件。
-
-## 安装
+Use Node.js 22.19 or later. Run one of the following commands, then enter `/reload` in any open Pi session.
 
 ```bash
-# 方式一：从 npm 安装（pi 连同更新一起管理）
 pi install npm:pi-scheduled-prompts
-
-# 方式二：从 GitHub 安装
-pi install git:github.com/xiaolikt/pi-scheduled-prompts
-
-# 方式二：本地开发（clone 后指向源文件，改完 /reload 即生效）
-git clone https://github.com/xiaolikt/pi-scheduled-prompts ~/Project/pi-scheduled-prompts
-# 然后在 ~/.pi/agent/settings.json 的 "extensions" 数组里加入：
-#   "/home/you/Project/pi-scheduled-prompts/scheduled-prompts.ts"
 ```
 
-## 对话式管理
+To install from GitHub instead, run
 
-直接在 Pi 对话中说“明早 07:10 提醒我检查构建，只运行一次”或“工作日早上九点新开会话生成晨报”。也可以说“列出当前任务”“暂停 s1”“恢复 s1”“删除 s1”。
+```bash
+pi install git:github.com/xiaolikt/pi-scheduled-prompts
+```
 
-| 模型工具 | 参数 |
+For local development, clone the repository and add the absolute path to `scheduled-prompts.ts` to the `extensions` array in `~/.pi/agent/settings.json`. Keep its sibling modules in place. Enable only one copy of the extension.
+
+## Quick start
+
+Ask Pi to “check the build every 15 minutes” or “start a fresh session every Friday at 6 PM to draft a changelog.” You can also use slash commands directly.
+
+```text
+/sched add 15m -- Check the latest build and summarize failures.
+/sched add "0 9 * * 1-5" -- Prepare a weekday briefing.
+/sched spawn "0 18 * * 5" -- Draft this week's changelog.
+/sched list
+```
+
+| Command | Where the prompt runs | Can the original Pi session exit? |
+|---|---|---|
+| `/sched add` | In the current conversation, using its context | No |
+| `/sched spawn` | In a fresh Pi session, preferring a [Herdr](https://herdr.dev) tab | No |
+| `/sched background` | In a separate `pi --print` process managed by a Linux systemd user service | Yes |
+
+The extension uses `pi.sendUserMessage()` for the current session. A busy agent receives the prompt as a follow-up. Each message includes a unique run ID so that a late delivery cannot match a new task with the same text.
+
+## Schedule formats
+
+| Format | Example | Meaning |
+|---|---|---|
+| Interval | `30s`, `15m`, `2h`, `1d` | Repeat from the creation time, with a minimum interval of one second |
+| Five-field cron | `10 7 * * 1-5` | Run at 07:10 on weekdays in the scheduler's local time zone |
+| One-time ISO 8601 | `2030-01-02T07:10:00+08:00` | Run once at the given instant. Choose a future date and include an offset or `Z` |
+
+Cron fields are minute, hour, day of month, month, and day of week. They accept wildcards, steps, ranges, and comma-separated lists. Sunday is 0 or 7. When both day fields are restricted without wildcards, either can match.
+
+## Manage tasks
+
+Use `/sched help` for the command list. Replace `<id>` with an ID from `/sched list`, such as `s1`. Background IDs start with `b`.
+
+| Command | Effect |
 |---|---|
-| `scheduled_prompts_create` | `spec`、`prompt`、可选 `mode`（默认 inject，可选 spawn、background）、`timeoutSeconds`（默认 0，不限时）和 `verify` |
-| `scheduled_prompts_list` | 无，返回当前分支及全局后台任务和 UTC 时间 |
-| `scheduled_prompts_manage` | `id` 和 `action`（pause、resume、remove、run），all 只作用于当前会话的暂停和恢复 |
-| `scheduled_prompts_edit` | `id`、可选 `spec`、`prompt`、`timeoutSeconds`、`verify` |
-| `scheduled_prompts_logs` | `id` 和可选 `offset`，每页最近 20 条，含开始、结束、预定时间和状态 |
+| `/sched add <spec> -- <prompt>` | Schedule a message in this session |
+| `/sched spawn <spec> -- <prompt>` | Schedule a fresh session |
+| `/sched background <spec> -- <prompt>` | Schedule a Linux background job |
+| `/sched list` | Show the current branch's schedules and all background jobs |
+| `/sched edit <id> <spec> -- <prompt>` | Replace the schedule and prompt. Intervals restart from the edit time |
+| `/sched timeout <id> <seconds>` | Set a timeout from 0 to 604800 seconds. The default of 0 disables it |
+| `/sched verify <id> <JSON>` | Configure an outcome check. Use `off` to remove it |
+| `/sched logs <id>` | Show the 20 most recent runs |
+| `/sched run <id>` | Request one extra run without canceling the schedule |
+| `/sched pause <id>` or `/sched resume <id>` | Pause or resume a task. Omit the ID or use `all` for session tasks only |
+| `/sched rm <id>` | Remove a schedule and retain its run history |
 
-工具与 `/sched` 共用状态。一次性任务使用带时区的 ISO 8601 时间，例如 `/sched add 2027-01-02T07:10:00+08:00 -- 检查构建`。到期后保留记录，下一次时间为空。手动 run 不会取消原计划。inject 和 spawn 依赖原 Pi 会话保持运行。
+Pausing or removing a task does not stop an active run. Pi may still deliver a follow-up it already accepted. Bulk resume skips expired or invalid tasks and reports the reasons. Completed one-time tasks remain visible with no next run.
 
-## 用法
+### Tools available to the model
 
-`/sched` 或 `/sched help` 查看全部命令：
+These tools share state with the slash commands. Tool timestamps are in UTC.
 
-| 命令 | 作用 |
+| Tool | Arguments |
 |---|---|
-| `/sched add <spec> -- <prompt>` | 添加：定时注入**本会话** |
-| `/sched spawn <spec> -- <prompt>` | 添加：定时**新开** pi 会话执行 |
-| `/sched background <spec> -- <prompt>` | 创建独立后台任务，ID 以 b 开头 |
-| `/sched edit <id> <spec> -- <prompt>` | 修改执行时间和内容，间隔从修改时重新计算 |
-| `/sched timeout <id> <秒>` | 设定执行超时，范围 0 至 604800 秒 |
-| `/sched verify <id> <JSON>` | 设置验收规则，传 off 可关闭 |
-| `/sched logs <id>` | 查看最近 20 条记录 |
-| `/sched list` | 列出全部任务与下次触发时间 |
-| `/sched run <id>` | 立即触发一次（测试） |
-| `/sched pause [id\|all]` / `resume` | 暂停 / 恢复 |
-| `/sched rm <id>` | 删除 |
+| `scheduled_prompts_create` | `spec`, `prompt`, optional `mode` (`inject` by default, `spawn`, or `background`), `timeoutSeconds`, and `verify` |
+| `scheduled_prompts_list` | None |
+| `scheduled_prompts_manage` | `id` and `action` (`pause`, `resume`, `remove`, or `run`) |
+| `scheduled_prompts_edit` | `id` and any of `spec`, `prompt`, `timeoutSeconds`, and `verify`. Pass `verify: {}` to clear the rule |
+| `scheduled_prompts_logs` | `id` and optional `offset` for pages of 20 runs, newest first |
 
-注入的消息带 `[⏰ scheduled s1 · 15m]` 前缀，便于在对话里辨认来源。
+## Run after Pi exits
 
-## 设计要点
+```text
+/sched background 10 7 * * * -- Generate the daily report in reports/daily.json.
+```
 
-- **注入原语**：`pi.sendUserMessage()`——idle 时直接开一轮，streaming 时 `deliverAs: "followUp"` 排队；不走终端模拟
-- **持久化**：`pi.appendEntry()` 写 custom entry（不进 LLM 上下文），`session_start` / `session_tree` 时从当前分支重建（同 id 最后一条生效，`removed` 为墓碑）
-- **补跑窗口**：默认 2 小时（`CATCH_UP_MS`）。pi 进程不在时不会触发；放 Herdr 标签页里进程常驻，关窗也照跑
-- **spawn 回退链**：`herdr-app do tab.new --argv '["pi"]' --task …` → 失败则 `detached pi --print` + 日志文件
+Background jobs use their creation directory and launch PATH. They need Pi credentials and any other resources available to the user service. They do not inherit conversation history. All Pi sessions using the same data directory can manage them. If a concurrent edit conflicts with yours, list the jobs again before retrying.
 
-## 执行与恢复
+### Restore jobs after a reboot
 
-- 间隔以创建时间为基准。进程休眠和会话恢复时，若保存的触发点已过期超过两小时，则跳到下一个未来时间，否则最多补一次。
-- 同一任务已有排队消息或正在运行时跳过本次触发，不积压。同一台机器上，共享数据库的多个进程按会话、任务 ID 和计划时间去重。不同任务之间不互斥。
-- 从 0.4.2 起，新建会话任务使用独立的内部 ID。不同分支各自创建的 `s1` 分开计时和记录历史。从共同祖先继承的任务保持同一身份。旧任务未发生编号冲突时保留原历史和原日志文件名。旧版已混合的历史留在数据库中，不自动归给任何分支。
-- 会话任务在登记执行前写入失败时保留原定时间，5 秒后重新检查。单个任务失败不阻塞其他任务。
-- 执行结束时若数据库暂时不可写，插件每 5 秒重试，并将确定的结果和原始结束时间暂存到 `~/.pi/agent/scheduled-prompts/pending-results/`。其他进程读取历史、Pi 启动或开机恢复时也可补写。补写不会重新执行任务或检查程序。如果数据库和暂存目录都无法写入，则只能保存在内存中。
-- 删除未确认送达的注入任务，会结束插件的等待记录。Pi 已接收的 followUp 消息仍可能执行。已经开始的任务会继续记录最终结果。
-- `/sched resume all` 跳过过期或无效的暂停任务，报告跳过原因，继续恢复其他任务。
-- `/sched list` 显示最近状态。注入以收到对应用户消息为准，用会话轮次的最后一条助手回复判断结果。发送后超过一分钟仍未确认，且会话空闲、队列为空时标记失败。
-- 后台模式记录启动及进程退出结果。Herdr 子会话通过运行 ID 回报助手轮次是否完成、报错或中止。子会话必须加载同一插件并共享数据库。60 秒内未确认启动则记录结果未知，后续触发仍会检查标签页状态。助手正常结束不代表业务目标已达成。
-- 会话任务自动触发明确提交失败且距下一次超过 30 秒时，30 秒后重试一次。模型报错、进程非零退出、启动超时等可能已经产生副作用的情况不自动重试。手动运行不重试。
-- 交互式 Pi 从对应的用户消息开始计时。超时调用 Pi 的 abort，可能会影响同一轮中的其他消息。独立进程从启动计时。Linux 下超时对进程组发送 SIGTERM，主进程先退出时继续等待同组子进程，五秒后仍存活则发送 SIGKILL。已自行脱离进程组的进程不在此范围内。
-- 从 0.3.0 开始，执行历史保存在 `~/.pi/agent/scheduled-prompts/tasks.sqlite`。后台任务指令也保存在此，独立后台输出保存在同目录的运行日志。历史不会在删除任务时自动清除。重叠而未派发的周期不会逐个记录。跨进程防重不保证崩溃后必定完成，也不实时同步两个已打开会话中的编辑。
+Run the following from the installed package directory. For a typical npm install through Pi, look in `~/.pi/agent/npm/node_modules/pi-scheduled-prompts`.
 
-## 独立后台任务
+```bash
+bash install-restore.sh
+systemctl --user is-enabled pi-scheduled-prompts-restore.service
+journalctl --user -u pi-scheduled-prompts-restore.service
+```
 
-例如 `/sched background 10 7 * * * -- 生成晨报`。后台任务使用创建时的目录和 PATH，依赖用户服务环境中的 Pi 登录配置。所有会话都能按 ID 管理它。暂停或删除不打断已经提交的执行。
+The installer enables a one-shot service. It may show as inactive after completing successfully. Rerun the installer if the package moves. The service restores pending background jobs when the systemd user manager starts. With lingering enabled, this can happen before login. Jobs that need a desktop or browser still depend on that environment.
 
-后台任务的编辑、删除和启动失败回滚均检查原始记录，防止旧版本覆盖其他会话的新修改。出现冲突时重新列出任务后再操作。
+Paused, removed, and completed jobs stay inactive. Interrupted runs are marked unknown and are not automatically repeated. After reboot the launcher uses the user service environment and adds Node and Pi locations to PATH.
 
-后台任务在同一 SQLite 事务中更新计划、写入执行记录和验收快照。写入失败会回滚，下一次恢复时仍按原计划和两小时补跑窗口处理。事务提交后若进程意外退出，无法保证外部操作已经完成，仍按结果未知处理。
+## Verify an outcome
 
-### 开机恢复
-
-在安装目录运行 `bash install-restore.sh`，安装并启用 `pi-scheduled-prompts-restore.service`。移动安装路径后重新执行安装脚本。用 `systemctl --user is-enabled pi-scheduled-prompts-restore.service` 检查是否启用。该服务为 oneshot，正常结束后显示 inactive。用 `journalctl --user -u pi-scheduled-prompts-restore.service` 查看恢复日志。
-
-systemd 用户管理器启动时会从 SQLite 恢复待执行的后台任务。开启 linger 的机器可在登录前启动。已暂停、已删除或已结束的任务不会按计划再次执行。中断的执行标记为结果未知，不自动重做。错过的触发仍遵循两小时补跑窗口。需要桌面、浏览器或交互登录的任务仍依赖相应环境。重启后使用用户服务的环境及启动脚本补充的 Node 和 Pi 路径。
-
-### 业务验收
-
-创建或编辑时可传 `verify` 对象。注入和 Herdr 任务在对应用户消息开始时采集验收快照，排队期间的变化不计入本次成果。独立后台任务在领取计划时采集，Herdr 回退的后台进程在启动前采集。任务正常结束后核验。失败、超时或中止的执行不会被判为通过。没有规则时显示“业务结果未验证”。日志只证明规则满足与否，应选择能反映真实业务状态的独立证据。
+A normal assistant reply or a zero exit code does not prove that a report was generated. Choose a rule that checks the intended result. Without a rule, the extension reports the business outcome as unverified.
 
 ```text
 /sched verify s1 {"file":"reports/daily.pdf"}
@@ -122,18 +115,25 @@ systemd 用户管理器启动时会从 SQLite 恢复待执行的后台任务。�
 /sched verify s1 off
 ```
 
-- 文件路径相对任务目录，要求新建或内容变化且非空。插件比较文件内容摘要，修改时间戳或重写完全相同的内容均无法通过。如需证明同一结果是重新生成的，请在文件中加入本次运行时间或使用独立检查程序。文本和 JSON 匹配限 4 MiB。JSON 路径按点分割，比较标量的字符串形式。原内容完整保留在文件开头时，文本仅匹配新增部分。覆盖写入且前缀改变时，匹配整个新文件。
-- 独立检查程序由用户事先安装在 `~/.pi/agent/scheduled-prompts/verifiers/`，需有可执行权限。只接受由字母、数字、下划线、短横线组成的名字。程序不带参数，工作目录为 verifiers，环境变量 `PI_RUN_ID` 和 `PI_RUN_STARTED_AT` 标识本次执行。应直接读取目标系统的最终状态。只有退出码 0 为通过，30 秒超时或输出超过 64 KiB 为失败。
-- `scheduled_prompts_edit` 传 `verify: {}` 可移除规则。业务验收失败不会自动重做可能已经产生副作用的操作。
+Each command replaces the previous rule. Relative paths resolve from the task directory. A file must be nonempty and new or changed in content. Touching a file or writing identical bytes does not pass. Text and JSON checks accept files up to 4 MiB. For append-only logs, only new bytes count. JSON paths use dot notation and compare scalar values as strings.
 
-## Roadmap
+For an independent check, install a trusted executable in `~/.pi/agent/scheduled-prompts/verifiers/`. Its name may contain letters, numbers, underscores, and hyphens. The program runs in that directory without arguments and receives `PI_RUN_ID` and `PI_RUN_STARTED_AT`. It must exit with code 0 within 30 seconds and keep each output stream within 64 KiB.
 
-- [x] LLM 工具：让模型自己创建/管理定时任务（`scheduled_prompts_create` 等）
-- [ ] 每任务可选 `deliverAs`（steer / followUp）
-- [ ] 6 段 cron + 秒级 / RRULE 子集
-- [x] 执行历史、超时、编辑、独立后台调度
-- [ ] spawn 模式可选 worktree 隔离
-- [x] 调度回归测试（Node.js 24+ 运行 `npm test`）
+Interactive runs capture the baseline when the matching message starts. Changes made while a prompt waits in the queue do not count. Background jobs capture the baseline when claiming a run. A headless fallback captures it just before launch. Failed checks do not resubmit the task.
+
+## Execution and recovery
+
+- **Session storage.** Pi stores schedules as custom entries on the current branch. Resume the session with `/resume` to continue. A new session without a file can lose schedules if you exit before its first message. Independently created tasks on sibling branches have distinct internal IDs. Inherited tasks keep their identity.
+- **Missed runs.** A saved occurrence up to two hours late runs once. Older occurrences are skipped. The scheduler skips overlaps instead of building up a queue for the same task.
+- **Concurrency.** Processes sharing the database deduplicate scheduled occurrences by session, task identity, and due time. Background jobs advance the schedule and record the run in one transaction. A crash after dispatch can leave an unknown outcome. Open sessions do not automatically synchronize edits.
+- **Retries.** On SQLite lock contention the scheduler yields and retries after about 250 ms. A failed automatic session submission may retry once after 30 seconds if the next occurrence is farther away. Manual runs, model errors, nonzero exits, and uncertain launches are not automatically retried.
+- **Timeouts.** Interactive runs start timing when their message begins. Aborting a turn can affect other messages in that turn. Linux headless runs receive SIGTERM as a process group, then SIGKILL after five seconds if needed. Processes that leave the group are outside this cleanup.
+- **Herdr.** The receiving session needs the same extension version and data directory. A one-use file supplies the timeout before database registration. If the tab never confirms startup, the result is marked unknown after 60 seconds. When Herdr is unavailable, the extension falls back to `pi --print` and logs to `~/.pi/agent/scheduled-spawn-<sessionId>-<id>-<uid>.log`.
+- **History.** SQLite stores run history and background prompts in `~/.pi/agent/scheduled-prompts/tasks.sqlite`. Background logs live in the same directory. If a result cannot be written, the extension retries every five seconds and saves it under `pending-results/` for recovery without repeating the task. If both locations are unwritable, only the in-memory copy remains.
+
+## Development
+
+Run `npm test` with Node.js 24 or later. The package includes JavaScript workers for npm installations and TypeScript sources for development. Planned features include per-task delivery preferences, second-level cron, recurrence rules, and optional worktree isolation for fresh sessions.
 
 ## License
 

@@ -18,7 +18,7 @@ import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
 import { globalScope, jobs, saveJob, startWorker, runPi } from "./background.ts";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -31,7 +31,35 @@ const ENTRY = "scheduled-prompt";
 import { parseSpec, computeNext, type Sched } from "./schedule.ts";
 export { parseSpec };
 import { validateVerification, type Verification } from "./verify.ts";
-import { assess, root, claim, finish, history, progress, beginExecution, flushResults, reportProgress, replayResults } from "./ledger.ts";
+import { assess, root, claim, finish, history, progress, beginExecution, flushResults, reportProgress, replayResults, isContention } from "./ledger.ts";
+// Pass timeout settings to the receiving Pi independently of the SQLite
+// writer. The prompt carries only a random identifier, never a trusted
+// duration. Unlink is the single-consumer claim shared with the sender.
+function handoffPath(token: string) {
+	return join(root, "herdr-" + token + ".json");
+}
+
+function takeHandoff(token: string) {
+	try {
+		const path = handoffPath(token);
+		const ticket = JSON.parse(readFileSync(path, "utf8"));
+		unlinkSync(path);
+		if (Number.isInteger(ticket.seconds) && ticket.seconds >= 0 && ticket.seconds <= 604800 &&
+			ticket.expires >= Date.now()) return Number(ticket.seconds);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") console.warn("Herdr 启动信息读取失败", String(err));
+	}
+	return undefined;
+}
+
+function discardHandoff(token: string) {
+	try { unlinkSync(handoffPath(token)); return true; }
+	catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") console.warn("Herdr 启动信息清理失败", String(err));
+		return false;
+	}
+}
+
 // ---------- 格式化 ----------
 
 function fmtRelative(ms: number): string {
@@ -276,32 +304,42 @@ export default function (pi: ExtensionAPI) {
 			s.tab = undefined;
 		}
 		const token = tokens.get(s)!;
-		const prompt = `[scheduled ${s.id} run=${token}] ${s.prompt}`;
+		const prompt = `[scheduled ${s.id} run=${token} v2] ${s.prompt}`;
 		progress(token, "等待 Herdr 确认");
 		s.tab = `⏰ ${s.id} ${summarize(s.prompt, 12)} · ${randomUUID().slice(0, 8)}`;
 		record(s, "正在启动 Herdr");
+		writeFileSync(handoffPath(token), JSON.stringify({
+			seconds: s.timeoutSeconds ?? 0, expires: Date.now() + 75000,
+		}), { flag:"wx", mode:0o600 });
+		let launched = false;
+		let uncertain: unknown;
 		try {
 			const r = await pi.exec("herdr-app", [
 				"do", "tab.new", "--name", s.tab, "--folder", s.cwd,
 				"--argv", JSON.stringify(["pi"]), "--task", prompt,
 			], { timeout: 15_000 });
-			if (!current(s)) return;
-			if (r.killed) return fail(s, "Herdr 启动结果未知，避免重复执行");
-			if (r.code === 0) {
+			if (r.killed) uncertain = "Herdr 启动结果未知，避免重复执行";
+			else launched = r.code === 0;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT" && !String(err).includes("ENOENT"))
+				uncertain = err;
+		}
+		// A receiver may have consumed the ticket before tab.new returned.
+		// Only fall back if the sender successfully revoked the unused ticket.
+		if (launched || !discardHandoff(token)) {
+			tokens.delete(s);
+			setDeadline(() => {
+				if (discardHandoff(token)) finish(token, "Herdr 未确认，结果未知", "等待 Herdr 确认");
+			}, 60000).unref();
+			if (current(s)) {
 				s.lastFiredAt = Date.now();
 				record(s, "Herdr 已启动");
-				tokens.delete(s); // 接收方通过 token 确认开始及最终结果
-				setDeadline(() => {
-					finish(token, "Herdr 未确认，结果未知", "等待 Herdr 确认");
-				}, 60000)?.unref?.();
 				notify(`🚀 ${s.id}: 已在 Herdr 新标签页启动 pi`);
-				return;
 			}
-		} catch (err) {
-			if (!current(s)) return;
-			if ((err as NodeJS.ErrnoException).code !== "ENOENT" && !String(err).includes("ENOENT"))
-				return fail(s, err);
+			return;
 		}
+		if (!current(s)) return;
+		if (uncertain) return fail(s, uncertain);
 		s.tab = undefined;
 		if (automatic && s.paused) return;
 		const session = liveCtx!.sessionManager.getSessionId().replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -339,7 +377,7 @@ export default function (pi: ExtensionAPI) {
 			});
 			return;
 		}
-		const text = `[⏰ scheduled ${s.id} · ${s.spec}] ${s.prompt}`;
+		const text = `[⏰ scheduled ${s.id} · ${s.spec} · run=${token}] ${s.prompt}`;
 		const busy = !liveCtx!.isIdle() || injections.size > 0;
 		injections.set(s, { text, started: false, sent: Date.now() });
 		try {
@@ -358,17 +396,26 @@ export default function (pi: ExtensionAPI) {
 		if (message.role !== "user") return;
 		const text = typeof message.content === "string" ? message.content :
 			message.content.map(c => c.type === "text" ? c.text : "").join("");
-		const marker = /^\[scheduled s\d+ run=([a-f0-9-]{36})\]/.exec(text);
+		const marker = /^\[scheduled s\d+ run=([a-f0-9-]{36})( v2)?\]/.exec(text);
 		if (marker && !remote) {
+			const token = marker[1];
+			if (marker[2]) {
+				const seconds = takeHandoff(token);
+				if (seconds == null) return; // stale, duplicate or untrusted marker
+				remote = token;
+				watch(token, seconds);
+			}
 			try {
-				const seconds = beginExecution(marker[1], "Herdr 执行中", "等待 Herdr 确认");
-				if (seconds != null) {
-					remote = marker[1];
-					watch(remote, seconds);
+				const seconds = beginExecution(token, "Herdr 执行中", "等待 Herdr 确认");
+				if (!marker[2] && seconds != null) {
+					// Compatibility with a sender running an older extension.
+					remote = token;
+					watch(token, seconds);
 				}
 			} catch (err) {
-				finish(marker[1], "无法记录 Herdr 开始，结果未知", "等待 Herdr 确认");
-				notify(String(err), "error");
+				// Registration is best effort after consuming a ticket. The
+				// timeout and agent_end still belong to this exact execution.
+				notify(`Herdr 开始信息未保存: ${String(err)}`, "error");
 			}
 		}
 		for (const [s, item] of injections) {
@@ -485,6 +532,10 @@ export default function (pi: ExtensionAPI) {
 				try {
 					tickTask(s, now);
 				} catch (err) {
+					if (isContention(err)) {
+						blockedUntil.set(s, Date.now() + 250);
+						continue;
+					}
 					blockedUntil.set(s, Date.now() + STATUS_MS);
 					notify(`${s.id} 调度异常，5 秒后重新检查: ${String(err)}`, "error");
 				}

@@ -13,7 +13,7 @@ export const root = process.env.PI_SCHEDULE_DIR || join(homedir(), ".pi", "agent
 mkdirSync(root, { recursive: true, mode: 0o700 });
 export const db = new DatabaseSync(join(root, "tasks.sqlite"));
 db.exec(`
- PRAGMA busy_timeout=5000;
+ PRAGMA busy_timeout=250;
  CREATE TABLE IF NOT EXISTS runs(
  token TEXT PRIMARY KEY, scope TEXT, task TEXT, due INTEGER, started INTEGER,
  ended INTEGER, owner INTEGER, status TEXT, seconds INTEGER, UNIQUE(scope,task,due)
@@ -25,7 +25,15 @@ db.exec(`
  CREATE TRIGGER IF NOT EXISTS clear_run_child AFTER UPDATE OF ended ON runs WHEN NEW.ended IS NOT NULL
  BEGIN DELETE FROM run_children WHERE token=NEW.token; END;
  CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+ PRAGMA busy_timeout=0;
 `);
+
+// Only initial schema creation has a short grace period. Never sleep on
+// SQLite locks while Pi is processing messages or supervising a deadline.
+export function isContention(err: unknown) {
+	const code = (err as {errcode?: number} | null)?.errcode;
+	return typeof code === "number" && ((code & 255) === 5 || (code & 255) === 6);
+}
 
 type Result = { status: string; ended: number; expected?: string };
 const pending = new Map<string, Result>();
@@ -120,13 +128,10 @@ export function progress(token: string, status: string, owner = process.pid) {
 // Advisory updates must not delay cancellation or abort the process on a busy DB.
 export function reportProgress(token: string, status: string, childPid?: number) {
 	try {
-		db.exec("PRAGMA busy_timeout=0");
 		if (childPid) db.prepare("INSERT OR REPLACE INTO run_children VALUES(?,?)").run(token, childPid);
 		progress(token, status);
 	} catch (err) {
 		console.warn("定时任务状态更新失败", String(err));
-	} finally {
-		try { db.exec("PRAGMA busy_timeout=5000"); } catch { /* closed during shutdown */ }
 	}
 }
 

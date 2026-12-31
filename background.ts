@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { assess, root, db, claim, finish, reportProgress, beginExecution, flushResults } from "./ledger.ts";
+import { assess, root, db, claim, finish, reportProgress, beginExecution, flushResults, isContention } from "./ledger.ts";
 import { computeNext, type Sched } from "./schedule.ts";
 
 export const globalScope = "background";
@@ -102,6 +102,20 @@ export function runPi(job: Sched, token: string, path = join(root, token + ".log
 	});
 }
 export async function worker(id: string) {
+	for (;;) {
+		try {
+			await runSchedule(id);
+			return;
+		} catch (err) {
+			if (!isContention(err)) throw err;
+			// Reread the persisted cursor after yielding: the claim and advance
+			// either committed together or both rolled back.
+			await new Promise(resolve => setTimeout(resolve, 250));
+		}
+	}
+}
+
+async function runSchedule(id: string) {
 	while (true) {
 		if (!flushResults()) {
 			await new Promise(resolve => setTimeout(resolve, 5000));

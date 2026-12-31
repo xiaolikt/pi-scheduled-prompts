@@ -719,3 +719,120 @@ test("removal does not discard the actual outcome of a started injection",async 
 	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
 	assert.match((await h.tool("logs",{id:"s1"})).runs[0].status,/完成/);
 });
+
+test("SQLite contention yields to an active deadline, then retries the original occurrence",async t=>{
+	const h=await setup(t);
+	const {DatabaseSync}=await import("node:sqlite");
+	const {root,db}=await import("./ledger.ts");
+	const writer=new DatabaseSync(join(root,"tasks.sqlite"));
+	let elapsed=0;
+	h.ctx.abort=()=>{elapsed=performance.now()-start;};
+	await h.tool("create",{spec:"1m",prompt:"timed",timeoutSeconds:2});
+	await h.command("add 61s -- other");
+	h.at(60000);
+	const start=performance.now();
+	h.events.message_start({message:{role:"user",content:h.sent[0]}});
+	assert.equal(db.prepare("PRAGMA busy_timeout").get().timeout,0);
+	writer.exec("BEGIN IMMEDIATE");
+	try {
+		await wait(1000);
+		const before=performance.now();
+		h.at(61000);
+		assert.ok(performance.now()-before<300);
+		assert.equal(h.sent.length,1);
+		assert.equal(h.delay(),250);
+		await wait(1250);
+		assert.ok(elapsed>=1850 && elapsed<2250,"abort fired after "+elapsed+"ms");
+	} finally {writer.exec("ROLLBACK");writer.close();}
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"aborted"}]});
+	h.at(62500);
+	assert.equal(h.sent.length,2);
+	assert.match(h.sent[1],/other$/);
+	assert.equal((await h.tool("logs",{id:"s2"})).runs[0].due,new Date(h.start+61000).toISOString());
+});
+
+test("late delivery after branch switch cannot start an identical new injection",async t=>{
+	const h=await setup(t);
+	h.ctx.isIdle=()=>false;
+	await h.command("add 1m -- repeat");
+	h.at(60000);
+	await h.command("rm s1");
+	h.entries.length=0;
+	await h.events.session_tree({},h.ctx);
+	await h.command("add 1m -- repeat");
+	h.at(120000);
+	assert.equal(h.sent.length,2);
+	assert.notEqual(h.sent[0],h.sent[1]);
+	h.events.message_start({message:{role:"user",content:h.sent[0]}});
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+	const [pending]=(await h.tool("logs",{id:"s1"})).runs;
+	assert.equal(pending.ended,null);
+	assert.match(pending.status,/followUp/);
+	h.events.message_start({message:{role:"user",content:h.sent[1]}});
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+	assert.match((await h.tool("logs",{id:"s1"})).runs[0].status,/完成/);
+});
+
+test("Herdr timeout survives failed start registration, and handoff cannot be replayed",async t=>{
+	let message,aborted=0;
+	const h=await setup(t,{async exec(_,args){message=args.at(-1);return {code:0}}});
+	const {db}=await import("./ledger.ts");
+	h.ctx.abort=()=>aborted++;
+	await h.tool("create",{mode:"spawn",spec:"1m",prompt:"timed",timeoutSeconds:1});
+	h.at(60000);
+	await wait(5);
+	db.exec("CREATE TEMP TRIGGER fail_herdr BEFORE UPDATE OF started ON runs BEGIN SELECT RAISE(ABORT,'start write failure'); END");
+	try {h.events.message_start({message:{role:"user",content:message}});}
+	finally {db.exec("DROP TRIGGER fail_herdr");}
+	assert.ok(h.notices.some(n=>n.includes("start write failure")));
+	await wait(1150);
+	assert.equal(aborted,1);
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"aborted"}]});
+	assert.equal((await h.tool("logs",{id:"s1"})).runs[0].status,"执行超时");
+	h.events.message_start({message:{role:"user",content:message}});
+	await wait(1100);
+	assert.equal(aborted,1);
+});
+
+test("background worker waits asynchronously for a write lock without dropping a one-shot", {skip:process.platform!=="linux"},async()=>{
+	const {DatabaseSync}=await import("node:sqlite");
+	const {root,history}=await import("./ledger.ts");
+	const {saveJob,worker,jobs}=await import("./background.ts");
+	const writer=new DatabaseSync(join(root,"tasks.sqlite"));
+	const id="blockretry";
+	const at=Date.now()-100;
+	const dir=mkdtempSync(join(root,"worker-lock-"));
+	writeFileSync(join(dir,"pi"),'#!/bin/sh\necho run >> count\n',{mode:0o700});
+	const old=process.env.PATH;
+	process.env.PATH=dir;
+	saveJob({id,mode:"background",spec:new Date(at).toISOString(),cwd:dir,nextAt:at,prompt:"test"});
+	try {
+		writer.exec("BEGIN IMMEDIATE");
+		const running=worker(id);
+		await wait(150);
+		assert.equal(history("background",id).length,0);
+		writer.exec("ROLLBACK");
+		await running;
+		assert.equal(history("background",id).length,1);
+		assert.equal(readFileSync(join(dir,"count"),"utf8"),"run\n");
+	} finally {
+		writer.close();
+		process.env.PATH=old;
+		saveJob({...jobs().find(j=>j.id===id),removed:true});
+	}
+});
+
+test("a consumed Herdr handoff prevents a second launch after a late CLI failure",async t=>{
+	const h=await setup(t,{async exec(_,args){
+		h.events.message_start({message:{role:"user",content:args.at(-1)}});
+		return {code:1,killed:true};
+	}});
+	await h.command("spawn 1m -- already received");
+	h.at(60000);
+	await wait(10);
+	const [active]=(await h.tool("logs",{id:"s1"})).runs;
+	assert.equal(active.status,"Herdr 执行中");
+	assert.equal(active.ended,null);
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+	assert.match((await h.tool("logs",{id:"s1"})).runs[0].status,/Herdr 会话轮次完成/);
+});
