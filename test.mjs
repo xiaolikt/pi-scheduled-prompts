@@ -1,0 +1,452 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { readFileSync, utimesSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
+
+registerHooks({
+	resolve(name, ctx, next) {
+		if (name === "typebox") return { shortCircuit: true, url: "data:text/javascript,export const Type={Integer:()=>({}),String:()=>({}),Optional:x=>x,Object:x=>x}" };
+		if (name === "@earendil-works/pi-tui")
+			return { shortCircuit: true, url: "data:text/javascript,export class Text{}" };
+		return next(name, ctx);
+	},
+});
+process.env.PI_SCHEDULE_DIR = mkdtempSync(join(tmpdir(), "pi-ledger-"));
+process.on("exit", () => rmSync(process.env.PI_SCHEDULE_DIR, {recursive:true,force:true}));
+let sequence = 0;
+const { default: plugin } = await import("./scheduled-prompts.ts");
+
+async function setup(t, overrides = {}) {
+	const tools = {}, events = {}, entries = [], sent = [], notices = [];
+	const start = +new Date(2026, 0, 1, 10);
+	let now = start, tick, delay, handler;
+	t.mock.method(Date, "now", () => now);
+	t.mock.method(global, "setTimeout", (fn, ms) => { tick = fn; delay = ms; });
+	const sessionId = "session" + ++sequence;
+	const ctx = {
+		cwd: process.cwd(), isIdle: () => true, hasPendingMessages: () => false,
+		ui: { notify: msg => notices.push(msg) },
+		sessionManager: { getBranch: () => [...entries], getSessionFile: () => "file", getSessionId: () => sessionId },
+	};
+	plugin({
+		registerTool: tool => tools[tool.name] = tool,
+		registerCommand: (_, cmd) => handler = cmd.handler,
+		registerEntryRenderer() {},
+		on: (key, fn) => events[key] = fn,
+		appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
+		sendUserMessage: text => sent.push(text),
+		...overrides,
+	});
+	await events.session_start({}, ctx);
+	return { tool: async (name, params = {}) => (await tools["scheduled_prompts_" + name].execute("test", params, undefined, undefined, ctx)).details, events, ctx, sent, notices, entries, command: args => handler(args, ctx),
+		last: () => entries.at(-1)?.data, delay: () => delay, start,
+		at: ms => { now = start + ms; tick(); } };
+}
+
+test("cron steps, OR, leap year, invalid dates", async t => {
+	const h = await setup(t);
+	for (const [spec, date] of [["*/2 * *", [2026,0,3]], ["* * */2", [2026,0,3]],
+		["1 * 5", [2026,0,2]], ["29 2 *", [2028,1,29]]]) {
+		await h.command("add 0 9 " + spec + " -- test");
+		assert.equal(h.last().nextAt, +new Date(...date, 9));
+	}
+	await h.command("add 0 9 31 2 * -- test");
+	assert.match(h.notices.at(-1), /没有可执行/);
+	assert.equal(h.entries.length, 4);
+});
+
+test("interval alignment, pending and active injection, outcome", async t => {
+	const h = await setup(t);
+	await h.command("add 1s -- test");
+	assert.equal(h.delay(), 1000);
+	h.at(1300);
+	assert.equal(h.delay(), 700);
+	h.at(2000);
+	assert.equal(h.last().lastFiredAt, null);
+	h.events.message_start({message:{role:"user", content:[{type:"text",text:h.sent[0]}]}});
+	h.at(3000);
+	assert.equal(h.sent.length, 1);
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"error"}]});
+	assert.match(h.last().result, /失败/);
+	h.at(4000);
+	assert.equal(h.sent.length, 2);
+});
+
+test("sleep skips stale work, recent resume runs once", async t => {
+	const h = await setup(t);
+	await h.command("add 1m -- test");
+	h.at(3 * 3600000);
+	assert.equal(h.sent.length, 0);
+	h.entries.at(-1).data.nextAt = Date.now() - 1000;
+	await h.events.session_start({}, h.ctx);
+	assert.equal(h.sent.length, 1);
+});
+
+test("rejected submission retries once without recording success", async t => {
+	let calls = 0;
+	const h = await setup(t, {sendUserMessage(){ calls++; throw Error("failed"); }});
+	await h.command("add 2m -- test");
+	h.at(120000);
+	h.at(150000);
+	h.at(180000);
+	assert.equal(calls, 2);
+	assert.equal(h.last().lastFiredAt, null);
+	assert.equal(h.last().retryAt, undefined);
+});
+
+test("Herdr skips working tab and starts again when done", async t => {
+	let message, name, status = "working", count = 0;
+	const h = await setup(t, {async exec(_, args) {
+		if (args[0] === "ls") return { code:0, stdout:JSON.stringify({spaces:[{tabs:[{name,terminals:[{status}]}]}]}) };
+		message = args.at(-1); name = args[3]; count++; return { code:0 };
+	}});
+	await h.command("spawn 1s -- test");
+	for (const ms of [1000,2000,3000]) {
+		h.at(ms);
+		await wait(1);
+		if (ms === 1000) {
+			h.events.message_start({message:{role:"user",content:message}});
+			h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+			assert.match((await h.tool("logs", {id:"s1"})).runs[0].status, /Herdr 会话轮次完成/);
+		}
+		if (ms === 2000) { assert.equal(count, 1); status = "done"; }
+	}
+	assert.equal(count, 2);
+});
+
+test("headless exit, logs and descriptors", {skip:process.platform !== "linux"}, async t => {
+	const dir = mkdtempSync(join(tmpdir(), "sched-"));
+	const { HOME, PATH } = process.env;
+	t.after(() => { Object.assign(process.env, { HOME, PATH }); rmSync(dir, {recursive:true}); });
+	mkdirSync(join(dir, ".pi/agent"), {recursive:true});
+	writeFileSync(join(dir, "pi"), "#!/bin/sh\necho test\nexit 7\n", {mode:0o700});
+	Object.assign(process.env, { HOME:dir, PATH:dir });
+	const h = await setup(t, {async exec(){return {code:1}}});
+	await h.command("spawn 1m -- test");
+	const fds = () => readdirSync("/proc/self/fd").length;
+	const before = fds();
+	for (let i=0;i<8;i++) {
+		await h.command("run s1");
+		for (let j=0;j<100 && !h.last().result.includes("退出");j++) await wait(5);
+		assert.match(h.last().result, /退出 7/);
+	}
+	assert.ok(fds() <= before + 1);
+	assert.deepEqual(readdirSync(join(dir, ".pi/agent")), ["scheduled-spawn-" + h.ctx.sessionManager.getSessionId() + "-s1.log"]);
+});
+
+test("pause cancels retry and invalid saved cron remains paused", async t => {
+	let calls = 0;
+	const h = await setup(t, { sendUserMessage() { calls++; throw Error("failed"); } });
+	await h.command("add 2m -- test");
+	h.at(120000);
+	await h.command("pause s1");
+	h.at(150000);
+	assert.equal(calls, 1);
+	assert.equal(h.last().retryAt, undefined);
+	h.last().spec = "0 9 31 2 *";
+	await h.events.session_tree({}, h.ctx);
+	await h.command("resume s1");
+	assert.match(h.notices.at(-1), /没有可执行/);
+	h.at(250000);
+	assert.equal(calls, 1);
+});
+
+test("unconfirmed injection expires only when pending queue is empty", async t => {
+	const h = await setup(t);
+	h.ctx.isIdle = () => false;
+	await h.command("add 5m -- test");
+	h.at(300000);
+	h.ctx.isIdle = () => true;
+	h.ctx.hasPendingMessages = () => true;
+	h.at(365000);
+	assert.match(h.last().result, /followUp/);
+	h.ctx.hasPendingMessages = () => false;
+	h.at(370000);
+	assert.match(h.last().result, /未收到注入确认/);
+});
+
+test("Herdr timeout does not launch a fallback or retry", async t => {
+	const h = await setup(t, { async exec() { return { killed:true, code:143 }; } });
+	await h.command("spawn 5m -- test");
+	h.at(300000);
+	await wait(1);
+	assert.match(h.last().result, /结果未知/);
+	assert.equal(h.last().retryAt, undefined);
+	assert.equal(h.last().lastFiredAt, null);
+});
+
+test("tool and slash command share state, prompts and controls", async t => {
+	const h = await setup(t);
+	const prompt = "check -- details\nnext line";
+	const { task } = await h.tool("create", {spec:"10 7 * * *", prompt});
+	assert.equal(task.mode, "inject");
+	await h.command("pause s1");
+	assert.equal((await h.tool("list")).tasks[0].paused, true);
+	await h.tool("manage", {action:"resume", id:"s1"});
+	await h.tool("manage", {action:"run", id:"s1"});
+	assert.ok(h.sent[0].endsWith(prompt));
+	await h.tool("manage", {action:"remove", id:"s1"});
+	await h.command("list");
+	assert.match(h.notices.at(-1), /暂无/);
+	await h.command("spawn 1h -- test");
+	assert.equal((await h.tool("list")).tasks[0].mode, "spawn");
+	await assert.rejects(h.tool("manage", {action:"remove", id:"all"}));
+});
+
+test("one-shot fires once across reload and rejects past or invalid times", async t => {
+	const h = await setup(t);
+	for (const spec of [new Date(h.start).toISOString(), "2027-02-30T07:10:00+08:00", "07:10"])
+		await assert.rejects(h.tool("create", {spec, prompt:"test"}));
+	const spec = new Date(h.start+10000).toISOString();
+	const { task } = await h.tool("create", {spec, prompt:"once"});
+	assert.equal(task.nextAt, spec);
+	await h.events.session_tree({}, h.ctx);
+	h.at(10000);
+	assert.equal(h.sent.length, 1);
+	assert.equal(h.last().nextAt, null);
+	await h.events.session_start({}, h.ctx);
+	h.at(86400000);
+	assert.equal(h.sent.length, 1);
+	await assert.rejects(h.tool("manage", {action:"resume", id:task.id}));
+});
+
+test("edit validates atomically, preserves omitted fields, history survives removal", async t => {
+	const h = await setup(t);
+	await h.command("add 1m -- original");
+	await h.command("edit s1 2m -- changed");
+	await h.tool("edit", {id:"s1",timeoutSeconds:30});
+	await assert.rejects(h.tool("edit", {id:"s1",spec:"bad",prompt:"lost"}));
+	const [task] = (await h.tool("list")).tasks;
+	assert.deepEqual([task.spec, task.prompt, task.timeoutSeconds],["2m","changed",30]);
+	h.at(120000);
+	h.events.message_start({message:{role:"user",content:h.sent[0]}});
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+	await h.command("rm s1");
+	assert.match((await h.tool("logs",{id:"s1"})).runs[0].status,/完成/);
+});
+
+test("two processes cannot claim the same occurrence or overlap", async () => {
+	const { spawn } = await import("node:child_process");
+	const attempt = () => new Promise((resolve,reject) => {
+		const p = spawn(process.execPath, ["--input-type=module","-e",
+			'import {claim,finish} from "./ledger.ts";const token=claim("race","s1",1000,0);if(token)finish(token,"ok");process.exitCode=token?0:1;'],
+			{stdio:"inherit"});
+		p.on("error",reject);
+		p.on("exit",resolve);
+	});
+	assert.deepEqual((await Promise.all([attempt(),attempt()])).sort(),[0,1]);
+	const {claim,finish} = await import("./ledger.ts");
+	const token = claim("race","s1",2000,0);
+	assert.ok(token);
+	assert.equal(claim("race","s1",3000,0),undefined);
+	finish(token,"ok");
+});
+
+test("isolated worker times out and preserves result", {skip:process.platform !== "linux"}, async () => {
+	const {saveJob, worker} = await import("./background.ts");
+	const {history,root} = await import("./ledger.ts");
+	const old = process.env.PATH;
+	writeFileSync(join(root,"pi"),"#!/bin/sh\nexec /bin/sleep 30\n",{mode:0o700});
+	process.env.PATH = root;
+	try {
+		saveJob({id:"btest", mode:"background", cwd:root, spec:new Date(Date.now()-100).toISOString(),
+			prompt:"dummy",nextAt:Date.now()-100,timeoutSeconds:1});
+		await worker("btest");
+		assert.equal(history("background","btest")[0].status,"执行超时");
+	} finally {
+		process.env.PATH=old;
+		saveJob({id:"btest",removed:true});
+	}
+});
+
+test("injection timeout starts only on matching user message", async t => {
+	const h = await setup(t);
+	let aborted = 0;
+	h.ctx.abort = () => { aborted++; h.events.agent_end({messages:[{role:"assistant",stopReason:"aborted"}]}); };
+	await h.tool("create",{spec:"2m", prompt:"test",timeoutSeconds:1});
+	h.at(120000);
+	h.events.message_start({message:{role:"user",content:"unrelated"}});
+	assert.equal(aborted,0);
+	h.events.message_start({message:{role:"user",content:h.sent[0]}});
+	await wait(1100);
+	assert.equal(aborted,1);
+	assert.equal((await h.tool("logs",{id:"s1"})).runs[0].status,"执行超时");
+});
+
+test("JSON acceptance requires a fresh matching artifact and is persisted across reload", async t => {
+	const h = await setup(t);
+	const path = join(process.env.PI_SCHEDULE_DIR, "report.json");
+	writeFileSync(path, '{"result":{"ok":true}}');
+	await h.tool("create",{spec:"1m",prompt:"report",verify:{file:path,jsonField:"result.ok",equals:"true"}});
+	await h.events.session_start({},h.ctx);
+	const run = async (ms,data) => {
+		h.at(ms);
+		h.events.message_start({message:{role:"user",content:h.sent.at(-1)}});
+		if (data) writeFileSync(path,data);
+		h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+		return (await h.tool("logs",{id:"s1"})).runs[0].status;
+	};
+	assert.match(await run(60000),/无法确认本次更新/);
+	assert.match(await run(120000,'{"result":{"ok":false}}'),/字段不匹配/);
+	assert.match(await run(180000,'{"result":{"ok":true}}'),/验收通过/);
+	await h.command("verify s1 off");
+	assert.match(await run(240000),/未验证/);
+	await assert.rejects(h.tool("edit",{id:"s1",verify:{check:"../other"}}));
+});
+
+test("Herdr receiver verifies original rule without trusting model output", async t => {
+	let text;
+	const h = await setup(t,{async exec(_,args){text=args.at(-1);return {code:0}}});
+	await h.tool("create",{mode:"spawn",spec:"1m",prompt:"write report",verify:{file:join(process.env.PI_SCHEDULE_DIR,"absent")}});
+	h.at(60000);
+	await wait(5);
+	h.events.message_start({message:{role:"user",content:text}});
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop",content:"成功"}]});
+	assert.match((await h.tool("logs",{id:"s1"})).runs[0].status,/验收失败/);
+});
+
+test("independent checker exit status and append-only evidence", async () => {
+	const { verify,snapshot } = await import("./verify.ts");
+	const { root } = await import("./ledger.ts");
+	const dir=join(root,"verifiers");
+	mkdirSync(dir,{recursive:true});
+	writeFileSync(join(dir,"check"),'#!/bin/sh\ntest "$PI_RUN_ID" = good\n',{mode:0o700});
+	const rule=snapshot({check:"check"},root);
+	assert.match(await verify(rule,root,"good",Date.now()),/通过/);
+	assert.match(await verify(rule,root,"bad",Date.now()),/失败/);
+	const path=join(root,"output.log");
+	writeFileSync(path,"SUCCESS\n");
+	const log=snapshot({file:path,contains:"SUCCESS"},root);
+	writeFileSync(path,"FAILED\n",{flag:"a"});
+	assert.match(verify(log,root,"x",Date.now()),/失败/);
+	writeFileSync(path,"SUCCESS\n",{flag:"a"});
+	assert.match(verify(log,root,"x",Date.now()),/通过/);
+});
+
+test("boot restore selects only runnable jobs and closes prior boot runs",async () => {
+	const {restore}=await import("./restore.ts");
+	const {saveJob}=await import("./background.ts");
+	const {db,claim,history,globalBoot}=await import("./ledger.ts");
+	for (const [id,paused,nextAt] of [["b1",false,123],["b2",true,123],["b3",false,null]]) saveJob({id,paused,nextAt});
+	const token=claim("background","b1",1,0);
+	db.prepare("UPDATE checks SET boot='previous' WHERE token=?").run(token);
+	const restored=[];
+	restore(id=>restored.push(id));
+	assert.deepEqual(restored,["b1"]);
+	if(globalBoot) assert.match(history("background","b1")[0].status,/系统重启/);
+	for(const id of ["b1","b2","b3"]) saveJob({id,removed:true});
+});
+
+test("run and evidence write errors roll back the cursor; restart executes once", async () => {
+	const {db, root, history} = await import("./ledger.ts");
+	const {saveJob, jobs, worker} = await import("./background.ts");
+	const previousPath = process.env.PATH;
+	const id = "brollback";
+	const at = Date.now() - 100;
+	const dir = mkdtempSync(join(root,"rollback-"));
+	writeFileSync(join(dir,"pi"),'#!/bin/sh\necho run >> count\n',{mode:0o700});
+	process.env.PATH = dir;
+	try {
+		saveJob({id, mode:"background", cwd:dir, spec:new Date(at).toISOString(), nextAt:at, prompt:"test"});
+		for (const table of ["runs","checks"]) {
+			db.exec(`CREATE TEMP TRIGGER write_error BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT,'write failed'); END`);
+			try { await assert.rejects(worker(id), /write failed/); }
+			finally { db.exec("DROP TRIGGER write_error"); }
+			assert.equal(jobs().find(j=>j.id===id).nextAt, at);
+			assert.equal(history("background",id).length,0);
+		}
+		await worker(id);
+		await worker(id);
+		assert.equal(readFileSync(join(dir,"count"),"utf8"),"run\n");
+		assert.equal(jobs().find(j=>j.id===id).nextAt,null);
+		assert.equal(history("background",id).length,1);
+	} finally {
+		process.env.PATH=previousPath;
+		saveJob({id,removed:true});
+	}
+});
+
+test("a busy task or stale worker cannot consume a pending one-shot",async () => {
+	const {claim, finish, db} = await import("./ledger.ts");
+	const {saveJob} = await import("./background.ts");
+	const id = "bbusy";
+	const get = () => db.prepare("SELECT data FROM jobs WHERE id=?").get(id).data;
+	saveJob({id,nextAt:123});
+	const previous = get();
+	const next = JSON.stringify({id,nextAt:null});
+	const active = claim("background",id,null,0);
+	assert.ok(active);
+	assert.equal(claim("background",id,123,0,undefined,{previous,next}), undefined);
+	assert.equal(get(),previous);
+	finish(active,"done");
+	saveJob({id,nextAt:456});
+	assert.equal(claim("background",id,123,0,undefined,{previous,next}), undefined);
+	assert.equal(JSON.parse(get()).nextAt,456);
+	saveJob({id,removed:true});
+});
+
+test("metadata-only changes and identical rewrites never validate stale evidence", async () => {
+	const {snapshot, verify} = await import("./verify.ts");
+	const {root} = await import("./ledger.ts");
+	const file = join(root,"stale.json");
+	const data = '{"ok":true}';
+	writeFileSync(file,data);
+	for (const rule of [{file},{file,contains:"true"},{file,jsonField:"ok",equals:"true"}]) {
+		const old = snapshot(rule,root);
+		utimesSync(file,1,1);
+		assert.match(verify(old,root,"x",0),/失败/);
+		writeFileSync(file,data);
+		assert.match(verify(old,root,"x",0),/失败/);
+	}
+});
+
+test("a longer replacement is searched from byte zero, append checks only new bytes",async () => {
+	const {snapshot, verify} = await import("./verify.ts");
+	const {root} = await import("./ledger.ts");
+	const file = join(root,"replace.log");
+	writeFileSync(file,"failed\n");
+	const rule = {file,contains:"SUCCESS"};
+	const original = snapshot(rule,root);
+	writeFileSync(file,"SUCCESS new report\n");
+	assert.match(verify(original,root,"x",0),/通过/);
+	const replaced = snapshot(rule,root);
+	writeFileSync(file,"failed again\n",{flag:"a"});
+	assert.match(verify(replaced,root,"x",0),/失败/);
+});
+
+test("timeout kills a TERM-resistant descendant after its leader exits", {skip:process.platform!=="linux",timeout:12000},async () => {
+	const {runPi} = await import("./background.ts");
+	const {claim,finish,root} = await import("./ledger.ts");
+	const dir = mkdtempSync(join(root,"process-"));
+	const old = process.env.PATH;
+	const token = claim("background","bgroup",1,1);
+	writeFileSync(join(dir,"pi"),`#!/bin/sh
+trap 'echo exited > leader; exit 0' TERM
+( trap '' TERM; exec /bin/sleep 25 ) &
+echo $! > descendant
+wait
+`,{mode:0o700});
+	process.env.PATH=dir;
+	const alive = () => {
+		try {
+			const pid=Number(readFileSync(join(dir,"descendant"),"utf8"));
+			return !/^State:\s+[ZX]/m.test(readFileSync("/proc/"+pid+"/status","utf8")) && pid;
+		} catch {return false;}
+	};
+	try {
+		const result = await runPi({id:"bgroup",mode:"background",cwd:dir,timeoutSeconds:1,prompt:"test"},token);
+		assert.equal(result,"执行超时");
+		assert.equal(readFileSync(join(dir,"leader"),"utf8").trim(),"exited");
+		assert.ok(Number(readFileSync(join(dir,"descendant"),"utf8"))>1);
+		for (let i=0;i<20 && alive();i++) await wait(25);
+		assert.equal(alive(),false);
+	} finally {
+		process.env.PATH=old;
+		const pid=alive();
+		if (pid) process.kill(pid,"SIGKILL");
+		finish(token,"test complete");
+	}
+});

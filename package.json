@@ -1,6 +1,6 @@
 {
 	"name": "pi-scheduled-prompts",
-	"version": "0.1.1",
+	"version": "0.4.1",
 	"description": "Scheduled prompts for pi: inject prompts into the live session on a timer/cron, or spawn a fresh pi session (Herdr tab / headless) to run them",
 	"keywords": [
 		"pi-package",
@@ -22,12 +22,27 @@
 	},
 	"files": [
 		"scheduled-prompts.ts",
-		"README.md"
+		"README.md",
+		"schedule.ts",
+		"ledger.ts",
+		"background.ts",
+		"worker.ts",
+		"verify.ts",
+		"restore.ts",
+		"restore.sh",
+		"install-restore.sh",
+		"dist",
+		"build.mjs"
 	],
 	"engines": {
-		"node": ">=18"
+		"node": ">=22.19.0"
 	},
 	"publishConfig": {
 		"access": "public"
-	}
+	},
+	"scripts": {
+		"test": "node --test test.mjs",
+		"prepack": "node build.mjs"
+	},
+	"type": "module"
 }
