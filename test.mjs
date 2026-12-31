@@ -836,3 +836,94 @@ test("a consumed Herdr handoff prevents a second launch after a late CLI failure
 	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
 	assert.match((await h.tool("logs",{id:"s1"})).runs[0].status,/Herdr 会话轮次完成/);
 });
+
+test("an overlap is recorded as skipped, persisted and not repeated after reload",async t=>{
+	const h=await setup(t);
+	await h.command("add 1m -- periodic");
+	h.at(60000);
+	h.events.message_start({message:{role:"user",content:h.sent[0]}});
+	h.at(120000);
+	assert.equal(h.sent.length,1);
+	const [skipped,active]=(await h.tool("logs",{id:"s1"})).runs;
+	assert.match(skipped.status,/上次执行未结束，本次跳过/);
+	assert.ok(skipped.ended);
+	assert.equal(skipped.due,new Date(h.start+120000).toISOString());
+	assert.equal(active.ended,null);
+	assert.equal(h.last().nextAt,h.start+180000);
+	assert.match(h.last().result,/本次跳过/);
+	assert.equal((await h.tool("list")).tasks[0].result,skipped.status);
+	await h.events.session_start({},h.ctx);
+	h.at(150000);
+	assert.equal(h.sent.length,1);
+	h.at(180000);
+	assert.equal(h.sent.length,2);
+});
+
+test("a busy database still shows the overlap in the session entry",async t=>{
+	const h=await setup(t);
+	const {db}=await import("./ledger.ts");
+	await h.command("add 1m -- periodic");
+	h.at(60000);
+	h.events.message_start({message:{role:"user",content:h.sent[0]}});
+	db.exec("CREATE TEMP TRIGGER reject_skip BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT,'skip write failure'); END");
+	try { h.at(120000); }
+	finally {db.exec("DROP TRIGGER reject_skip");}
+	assert.equal(h.sent.length,1);
+	assert.match(h.last().result,/本次跳过/);
+	assert.equal(h.last().nextAt,h.start+180000);
+	assert.equal((await h.tool("logs",{id:"s1"})).runs.length,1);
+});
+
+test("pausing a background job cancels a manual run that has not started",async t=>{
+	const {saveJob,jobs}=await import("./background.ts");
+	const id="bmanual";
+	const nextAt=Date.now()+3600000;
+	saveJob({id,mode:"background",spec:"1h",prompt:"manual",cwd:process.cwd(),paused:true,manual:true,nextAt});
+	try {
+		const h=await setup(t);
+		assert.equal(jobs().find(j=>j.id===id).manual,true);
+		const {message}=await h.tool("manage",{action:"pause",id});
+		assert.match(message,/已暂停: bmanual/);
+		const job=jobs().find(j=>j.id===id);
+		assert.equal(job.paused,true);
+		assert.equal(job.manual,false);
+		assert.equal(job.nextAt,nextAt);
+	} finally {saveJob({...jobs().find(j=>j.id===id),removed:true});}
+});
+
+test("a lost systemd-run race does not roll back the edit that asked for a worker",async()=>{
+	const {startWorker}=await import("./background.ts");
+	const {root}=await import("./ledger.ts");
+	const dir=mkdtempSync(join(root,"systemd-"));
+	const old=process.env.PATH;
+	writeFileSync(join(dir,"systemctl"),`#!/bin/sh
+if [ "$2" = is-active ]; then [ -e "${dir}/launched" ] && exit 0; exit 3; fi
+exit 0
+`,{mode:0o700});
+	writeFileSync(join(dir,"systemd-run"),`#!/bin/sh
+touch "${dir}/launched"
+echo "Failed to start unit: Unit pi-schedule-brace.service already exists." >&2
+exit 1
+`,{mode:0o700});
+	process.env.PATH=dir+":"+old;
+	try { startWorker("brace"); }
+	finally {process.env.PATH=old;rmSync(dir,{recursive:true,force:true});}
+});
+
+test("the restore installer warns when lingering is off",async()=>{
+	const {spawnSync}=await import("node:child_process");
+	const dir=mkdtempSync(join(tmpdir(),"install-"));
+	const {PATH,XDG_CONFIG_HOME}=process.env;
+	writeFileSync(join(dir,"loginctl"),'#!/bin/sh\necho "Linger=$LINGER"',{mode:0o700});
+	writeFileSync(join(dir,"systemctl"),"#!/bin/sh\nexit 0\n",{mode:0o700});
+	const install=(linger)=>spawnSync("bash",["install-restore.sh"],{encoding:"utf8",env:{...process.env,PATH:dir+":"+PATH,XDG_CONFIG_HOME:dir,LINGER:linger}});
+	const warn=install("no");
+	try {
+		assert.equal(warn.status,0,warn.stderr);
+		assert.match(warn.stderr,/lingering is off/);
+		assert.match(warn.stderr,/loginctl enable-linger/);
+		const quiet=install("yes");
+		assert.equal(quiet.status,0,quiet.stderr);
+		assert.doesNotMatch(quiet.stderr,/lingering/);
+	} finally {Object.assign(process.env,{PATH,XDG_CONFIG_HOME});rmSync(dir,{recursive:true,force:true});}
+});

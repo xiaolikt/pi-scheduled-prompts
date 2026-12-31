@@ -67,7 +67,7 @@ Use `/sched help` for the command list. Replace `<id>` with an ID from `/sched l
 | `/sched pause <id>` or `/sched resume <id>` | Pause or resume a task. Omit the ID or use `all` for session tasks only |
 | `/sched rm <id>` | Remove a schedule and retain its run history |
 
-Pausing or removing a task does not stop an active run. Pi may still deliver a follow-up it already accepted. Bulk resume skips expired or invalid tasks and reports the reasons. Completed one-time tasks remain visible with no next run.
+Pausing or removing a task does not stop an active run. Pausing cancels a requested run that has not started yet. Pi may still deliver a follow-up it already accepted. Bulk resume skips expired or invalid tasks and reports the reasons. Completed one-time tasks remain visible with no next run.
 
 ### Tools available to the model
 
@@ -99,7 +99,7 @@ systemctl --user is-enabled pi-scheduled-prompts-restore.service
 journalctl --user -u pi-scheduled-prompts-restore.service
 ```
 
-The installer enables a one-shot service. It may show as inactive after completing successfully. Rerun the installer if the package moves. The service restores pending background jobs when the systemd user manager starts. With lingering enabled, this can happen before login. Jobs that need a desktop or browser still depend on that environment.
+The installer enables a one-shot service. It may show as inactive after completing successfully. Rerun the installer if the package moves. The service restores pending background jobs when the systemd user manager starts. With lingering enabled, this can happen before login: run `loginctl enable-linger "$USER"` as that user and check `loginctl show-user "$USER" -p Linger`. The installer warns when lingering is off, because jobs are then restored only after a desktop login. Jobs that need a desktop or browser still depend on that environment.
 
 Paused, removed, and completed jobs stay inactive. Interrupted runs are marked unknown and are not automatically repeated. After reboot the launcher uses the user service environment and adds Node and Pi locations to PATH.
 
@@ -124,7 +124,7 @@ Interactive runs capture the baseline when the matching message starts. Changes 
 ## Execution and recovery
 
 - **Session storage.** Pi stores schedules as custom entries on the current branch. Resume the session with `/resume` to continue. A new session without a file can lose schedules if you exit before its first message. Independently created tasks on sibling branches have distinct internal IDs. Inherited tasks keep their identity.
-- **Missed runs.** A saved occurrence up to two hours late runs once. Older occurrences are skipped. The scheduler skips overlaps instead of building up a queue for the same task.
+- **Missed runs.** A saved occurrence up to two hours late runs once. Older occurrences are skipped. The scheduler skips overlaps instead of building up a queue for the same task. A skipped overlap is written to `/sched logs` as 上次执行未结束，本次跳过 together with the advanced next run, so a reload does not repeat it.
 - **Concurrency.** Processes sharing the database deduplicate scheduled occurrences by session, task identity, and due time. Background jobs advance the schedule and record the run in one transaction. A crash after dispatch can leave an unknown outcome. Open sessions do not automatically synchronize edits.
 - **Retries.** On SQLite lock contention the scheduler yields and retries after about 250 ms. A failed automatic session submission may retry once after 30 seconds if the next occurrence is farther away. Manual runs, model errors, nonzero exits, and uncertain launches are not automatically retried.
 - **Timeouts.** Interactive runs start timing when their message begins. Aborting a turn can affect other messages in that turn. Linux headless runs receive SIGTERM as a process group, then SIGKILL after five seconds if needed. Processes that leave the group are outside this cleanup.

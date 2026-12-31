@@ -43,12 +43,14 @@ export function startWorker(id: string) {
 	const unit = "pi-schedule-" + id;
 	const compiled = new URL("./dist/worker.js", import.meta.url);
 	const entry = existsSync(compiled) ? compiled : new URL("./worker.ts", import.meta.url);
-	const active = spawnSync("systemctl", ["--user", "is-active", "--quiet", unit]);
-	if (active.status === 0) return;
+	const active = () => spawnSync("systemctl", ["--user", "is-active", "--quiet", unit]).status === 0;
+	if (active()) return;
 	const r = spawnSync("systemd-run", ["--user", "--collect", "--quiet", "--service-type=exec", "--property=Restart=on-failure", "--property=RestartSec=10s",
 		"--unit=" + unit, "--setenv=PATH=" + process.env.PATH, "--setenv=PI_SCHEDULE_DIR=" + root,
 		process.execPath, fileURLToPath(entry), id], {encoding:"utf8"});
-	if (r.status !== 0) throw new Error(r.error?.message || r.stderr || "无法启动用户服务");
+	// The unit may have appeared between the check and the launch. A running
+	// worker is the goal; a lost race must not roll back the edit that asked for it.
+	if (r.status !== 0 && !active()) throw new Error(r.error?.message || r.stderr || "无法启动用户服务");
 }
 export function runPi(job: Sched, token: string, path = join(root, token + ".log"), onStart?: (pid: number) => void) {
 	// Background workers snapshot in the claim transaction. A spawn fallback

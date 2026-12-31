@@ -121,6 +121,14 @@ export function finish(token: string, status: string, expected?: string) {
 	}
 }
 
+// An occurrence dropped because the previous run is still active is still an
+// occurrence. Closing it in history shows the skip in /sched logs and keeps
+// other processes from claiming it later.
+export function skip(scope: string, id: string, due: number | null, reason: string) {
+	db.prepare("INSERT INTO runs VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING")
+		.run(randomUUID(), scope, id, due, Date.now(), Date.now(), process.pid, reason, 0);
+}
+
 export function progress(token: string, status: string, owner = process.pid) {
 	db.prepare("UPDATE runs SET status=?,owner=? WHERE token=? AND ended IS NULL").run(status, owner, token);
 }

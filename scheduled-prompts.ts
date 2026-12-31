@@ -31,7 +31,7 @@ const ENTRY = "scheduled-prompt";
 import { parseSpec, computeNext, type Sched } from "./schedule.ts";
 export { parseSpec };
 import { validateVerification, type Verification } from "./verify.ts";
-import { assess, root, claim, finish, history, progress, beginExecution, flushResults, reportProgress, replayResults, isContention } from "./ledger.ts";
+import { assess, root, claim, finish, history, progress, beginExecution, flushResults, reportProgress, replayResults, isContention, skip } from "./ledger.ts";
 // Pass timeout settings to the receiving Pi independently of the SQLite
 // writer. The prompt carries only a random identifier, never a trusted
 // duration. Unlink is the single-consumer claim shared with the sender.
@@ -521,7 +521,16 @@ export default function (pi: ExtensionAPI) {
 		s.nextAt = next;
 		if (stale) record(s, "已跳过过期触发");
 		else if (token) dispatch(s, true, regular, token);
+		else if (busy) skipOverlap(s, regular ? due : null);
 		else if (next == null) persist(s);
+	}
+
+	function skipOverlap(s: Sched, due: number | null) {
+		const reason = "上次执行未结束，本次跳过";
+		// The session card still shows the skip when the database is busy.
+		try { skip(scope(s.id), s.id, due, reason); }
+		catch (err) { console.warn("定时任务跳过记录失败", String(err)); }
+		record(s, reason);
 	}
 
 	function tick() {
@@ -684,6 +693,8 @@ export default function (pi: ExtensionAPI) {
 		else {
 			draft.retryAt = undefined;
 			draft.paused = action === "pause";
+			// A requested run that has not started yet follows the pause.
+			if (draft.paused) draft.manual = false;
 		}
 		if (draft.mode === "background") commitJob(draft);
 		else {

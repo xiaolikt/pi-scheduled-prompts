@@ -26,3 +26,8 @@ WantedBy=default.target
 UNIT
 systemctl --user daemon-reload
 systemctl --user enable --now pi-scheduled-prompts-restore.service
+# Without lingering, systemd starts the user manager only at desktop login.
+if ! loginctl show-user "$USER" -p Linger 2>/dev/null | grep -qx 'Linger=yes'; then
+    echo "Warning: lingering is off for $USER; jobs are restored only after this user logs in." >&2
+    echo "To restore them before login: loginctl enable-linger $USER" >&2
+fi
