@@ -31,7 +31,7 @@ const ENTRY = "scheduled-prompt";
 import { parseSpec, computeNext, type Sched } from "./schedule.ts";
 export { parseSpec };
 import { validateVerification, type Verification } from "./verify.ts";
-import { assess, root, claim, finish, history, progress, beginExecution, flushResults } from "./ledger.ts";
+import { assess, root, claim, finish, history, progress, beginExecution, flushResults, reportProgress, replayResults } from "./ledger.ts";
 // ---------- 格式化 ----------
 
 function fmtRelative(ms: number): string {
@@ -72,18 +72,22 @@ export default function (pi: ExtensionAPI) {
 	const blockedUntil = new WeakMap<Sched, number>();
 	const tokens = new WeakMap<Sched, string>();
 	const deadlines = new Map<string, ReturnType<typeof setTimeout>>();
+	const timedOut = new Set<string>();
 	let remote: string | undefined;
 	function watch(token: string, seconds?: number) {
 		if (!seconds || deadlines.has(token)) return;
 		deadlines.set(token, setDeadline(() => {
-			progress(token, "执行超时，正在中止");
-			liveCtx?.abort();
+			timedOut.add(token);
+			try { liveCtx?.abort(); }
+			catch (err) { notify("中止任务失败: " + String(err), "error"); }
+			// abort() may synchronously fire agent_end and complete this run.
+			if (timedOut.has(token)) reportProgress(token, "执行超时，正在中止");
 		}, seconds * 1000));
 	}
 	function complete(token: string, status: string) {
 		clearTimeout(deadlines.get(token));
 		deadlines.delete(token);
-		finish(token, status);
+		finish(token, timedOut.delete(token) ? "执行超时" : status);
 	}
 	function release(s: Sched, status: string) {
 		const token = tokens.get(s);
@@ -226,6 +230,13 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function fail(s: Sched, err: unknown, retry = false) {
+		const token = tokens.get(s);
+		if (token && timedOut.has(token)) {
+			release(s, "执行超时");
+			record(s, "执行超时");
+			notify(`${s.id} 执行超时`, "error");
+			return;
+		}
 		release(s, "失败: " + String(err));
 		if (!current(s)) return;
 		if (retry && !s.paused && s.nextAt && s.nextAt > Date.now() + 30_000) {
@@ -338,7 +349,7 @@ export default function (pi: ExtensionAPI) {
 			fail(s, err, retry);
 			return;
 		}
-		progress(token, busy ? "等待 followUp" : "等待注入确认");
+		reportProgress(token, busy ? "等待 followUp" : "等待注入确认");
 		record(s, busy ? "等待 followUp" : "等待注入确认");
 		notify(`⏰ ${s.id}: ${s.result}`);
 	}
@@ -378,6 +389,11 @@ export default function (pi: ExtensionAPI) {
 	function evaluate(token: string, label: string, s?: Sched) {
 		clearTimeout(deadlines.get(token));
 		deadlines.delete(token);
+		if (timedOut.delete(token)) {
+			finish(token, "执行超时");
+			if (s) record(s, "执行超时");
+			return;
+		}
 		const result = assess(token, label);
 		if (s) {
 			if (typeof result === "string") record(s, result);
@@ -622,7 +638,15 @@ export default function (pi: ExtensionAPI) {
 		else {
 			persist(draft);
 			Object.assign(s, draft);
-			if (s.removed) schedules.delete(s.id);
+			if (s.removed) {
+				schedules.delete(s.id);
+				const item = injections.get(s);
+				if (item && !item.started) {
+					injections.delete(s);
+					release(s, "已删除，未确认送达；已提交的消息仍可能执行");
+					return "已提交给 Pi 的消息仍可能执行";
+				}
+			}
 		}
 	}
 
@@ -631,11 +655,12 @@ export default function (pi: ExtensionAPI) {
 		const hits = bulk ? [...schedules.values()].filter(s => s.nextAt != null && s.paused !== (action === "pause"))
 			: [findTask(id)].filter((s): s is Sched => !!s);
 		if (!hits.length && !bulk) throw new Error(`找不到 ${id || "(缺 id)"}，用 /sched list 查看`);
+		let warning: string | undefined;
 		const changed: string[] = [];
 		const skipped: string[] = [];
 		for (const s of hits) {
 			try {
-				if (action !== "run") changeState(s, action);
+				if (action !== "run") warning = changeState(s, action);
 				else if (s.mode === "background") {
 					if (s.manual || history(globalScope, id, 1)[0]?.ended === null) throw new Error("任务已提交");
 					commitJob({ ...s, manual: true });
@@ -653,6 +678,7 @@ export default function (pi: ExtensionAPI) {
 		arm();
 		const label = { run: "已请求立即执行，结果请查看任务状态", pause: "已暂停", resume: "已恢复", rm: "已删除" };
 		const summary = changed.length ? `${label[action]}: ${changed.join(", ")}` : "没有需要更改的任务";
+		if (warning) return summary + "；" + warning;
 		return skipped.length ? summary + "；跳过: " + skipped.join(", ") : summary;
 	}
 
@@ -828,6 +854,8 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		liveCtx = ctx;
+		try { replayResults(); }
+		catch (err) { notify("任务结果补写暂时失败: " + String(err), "warning"); }
 		reconstruct(ctx);
 		tick();
 		if (schedules.size > 0 && ctx.hasUI) {

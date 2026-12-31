@@ -1,9 +1,10 @@
 import { jobs, startWorker } from "./background.ts";
-import { db, globalBoot } from "./ledger.ts";
+import { db, globalBoot, replayResults } from "./ledger.ts";
 
 // A boot may reuse the previous worker's PID. Never resume an interrupted
 // execution blindly: it may have already performed an external action.
 export function restore(start = startWorker) {
+	replayResults();
 	if (globalBoot) {
 		db.prepare(`UPDATE runs SET ended=?,status='系统重启，业务结果未知'
 			WHERE ended IS NULL AND token IN (SELECT token FROM checks WHERE boot<>? AND boot<>'')`)

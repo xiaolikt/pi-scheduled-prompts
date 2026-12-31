@@ -615,3 +615,107 @@ test("stale background edits, deletes and launch rollbacks cannot overwrite newe
 	assert.throws(()=>saveJob({...stale,paused:false}),/已被修改或删除/);
 	assert.equal(read(),undefined);
 });
+
+test("timeout aborts even if the status update fails and agent_end arrives later",async t=>{
+	const h=await setup(t);
+	const {db}=await import("./ledger.ts");
+	let aborted=0;
+	h.ctx.abort=()=>aborted++;
+	await h.tool("create",{spec:"1m",prompt:"timeout",timeoutSeconds:1});
+	h.at(60000);
+	h.events.message_start({message:{role:"user",content:h.sent[0]}});
+	db.exec("CREATE TEMP TRIGGER reject_timeout BEFORE UPDATE OF status ON runs WHEN NEW.status='执行超时，正在中止' BEGIN SELECT RAISE(ABORT,'timeout write failure'); END");
+	try { await wait(1150); }
+	finally {db.exec("DROP TRIGGER reject_timeout");}
+	assert.equal(aborted,1);
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+	assert.equal((await h.tool("logs",{id:"s1"})).runs[0].status,"执行超时");
+	assert.equal(h.last().result,"执行超时");
+});
+
+test("a failed spawn progress write cannot crash the worker or disable its timeout", {skip:process.platform!=="linux"},async()=>{
+	const {runPi}=await import("./background.ts");
+	const {root,db,claim,finish}=await import("./ledger.ts");
+	const dir=mkdtempSync(join(root,"spawn-fault-"));
+	writeFileSync(join(dir,"pi"),"#!/bin/sh\nexec /bin/sleep 12\n",{mode:0o700});
+	const token=claim("background","bfault",1,1);
+	const old=process.env.PATH;
+	process.env.PATH=dir;
+	db.exec("CREATE TEMP TRIGGER reject_spawn BEFORE UPDATE OF status ON runs WHEN NEW.status='后台运行中' BEGIN SELECT RAISE(ABORT,'spawn write failure'); END");
+	try {
+		const result=await runPi({id:"bfault",mode:"background",cwd:dir,prompt:"test",timeoutSeconds:1},token);
+		assert.equal(result,"执行超时");
+	} finally {
+		process.env.PATH=old;
+		db.exec("DROP TRIGGER reject_spawn");
+		finish(token,"test done");
+	}
+});
+
+test("a second process replays the exact pending result even after child exit",async()=>{
+	const {db,claim,finish,progress,flushResults,history}=await import("./ledger.ts");
+	const {spawnSync}=await import("node:child_process");
+	const token=claim("cross","s1",1,0);
+	const child=spawnSync(process.execPath,["-e",""]);
+	progress(token,"后台运行中",child.pid);
+	db.exec("CREATE TEMP TRIGGER reject_finish BEFORE UPDATE OF ended ON runs BEGIN SELECT RAISE(ABORT,'temporary finish failure'); END");
+	try { finish(token,"结果已确认"); }
+	finally {db.exec("DROP TRIGGER reject_finish");}
+	const observer=spawnSync(process.execPath,["--input-type=module","-e",
+		'import {history} from "./ledger.ts"; console.log(history("cross","s1")[0].status)'],{encoding:"utf8"});
+	assert.equal(observer.status,0,observer.stderr);
+	assert.equal(observer.stdout.trim(),"结果已确认");
+	assert.equal(flushResults(),true);
+	assert.equal(history("cross","s1")[0].status,"结果已确认");
+});
+
+test("late authoritative completion can repair an orphan result but cannot replace a completed run", async()=>{
+	const {claim,finish,history}=await import("./ledger.ts");
+	const token=claim("late","s1",1,0);
+	finish(token,"执行进程已退出，结果未知","已提交");
+	finish(token,"已完成");
+	finish(token,"不应覆盖");
+	assert.equal(history("late","s1")[0].status,"已完成");
+});
+
+test("restoring after process exit replays the result without running the job",async()=>{
+	const {spawnSync}=await import("node:child_process");
+	const {restore}=await import("./restore.ts");
+	const {history}=await import("./ledger.ts");
+	const child=spawnSync(process.execPath,["--input-type=module","-e",`
+		import {db,claim,finish} from "./ledger.ts";
+		const token=claim("lost","s1",2,0);
+		db.exec("CREATE TEMP TRIGGER fail BEFORE UPDATE OF ended ON runs BEGIN SELECT RAISE(ABORT,'fault'); END");
+		finish(token,"进程退出前的真实结果");
+	`],{encoding:"utf8"});
+	assert.equal(child.status,0,child.stderr);
+	restore(()=>assert.fail("unexpected task"));
+	assert.equal(history("lost","s1")[0].status,"进程退出前的真实结果");
+});
+
+test("removing a queued task closes history and no longer makes a new task look busy",async t=>{
+	const options=[];
+	const h=await setup(t,{sendUserMessage(_,opt){options.push(opt)}});
+	h.ctx.isIdle=()=>false;
+	await h.command("add 1m -- pending");
+	h.at(60000);
+	await h.command("rm s1");
+	assert.match(h.notices.at(-1),/仍可能执行/);
+	const [run]=(await h.tool("logs",{id:"s1"})).runs;
+	assert.match(run.status,/已删除.*未确认送达/);
+	assert.ok(run.ended);
+	h.ctx.isIdle=()=>true;
+	await h.command("add 1m -- new");
+	h.at(120000);
+	assert.deepEqual(options,[{deliverAs:"followUp"},undefined]);
+});
+
+test("removal does not discard the actual outcome of a started injection",async t=>{
+	const h=await setup(t);
+	await h.command("add 1m -- active");
+	h.at(60000);
+	h.events.message_start({message:{role:"user",content:h.sent[0]}});
+	await h.command("rm s1");
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+	assert.match((await h.tool("logs",{id:"s1"})).runs[0].status,/完成/);
+});

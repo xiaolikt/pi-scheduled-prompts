@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { assess, root, db, claim, finish, progress, beginExecution, flushResults } from "./ledger.ts";
+import { assess, root, db, claim, finish, reportProgress, beginExecution, flushResults } from "./ledger.ts";
 import { computeNext, type Sched } from "./schedule.ts";
 
 export const globalScope = "background";
@@ -75,8 +75,6 @@ export function runPi(job: Sched, token: string, path = join(root, token + ".log
 		}
 	}
 	child.once("spawn", () => {
-		progress(token, "后台运行中", job.mode === "background" ? process.pid : child.pid);
-		onStart?.(child.pid!);
 		if (job.timeoutSeconds) timeout = setTimeout(() => {
 			expired = true;
 			signalGroup("SIGTERM");
@@ -90,6 +88,9 @@ export function runPi(job: Sched, token: string, path = join(root, token + ".log
 				signalGroup("SIGKILL");
 			})();
 		}, job.timeoutSeconds * 1000);
+		reportProgress(token, "后台运行中", child.pid);
+		try { onStart?.(child.pid!); }
+		catch (err) { console.warn("后台任务启动通知失败", String(err)); }
 	});
 	return new Promise<string>(resolve => {
 		child.once("error", e => resolve("启动失败 " + e.message));
