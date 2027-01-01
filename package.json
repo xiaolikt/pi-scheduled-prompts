@@ -1,7 +1,7 @@
 {
 	"name": "pi-scheduled-prompts",
-	"version": "0.4.7",
-	"description": "Schedule Pi prompts with intervals, cron, or one-time dates. Run in the current session, a new Herdr tab, or a Linux background service.",
+	"version": "0.5.0",
+	"description": "Schedule prompts in the current Pi session or a new session using intervals, cron, or one-time dates.",
 	"keywords": [
 		"pi-package",
 		"pi-extension",
@@ -25,15 +25,9 @@
 		"README.md",
 		"schedule.ts",
 		"ledger.ts",
-		"background.ts",
-		"worker.ts",
 		"verify.ts",
-		"restore.ts",
-		"restore.sh",
-		"install-restore.sh",
-		"dist",
-		"build.mjs",
-		"docs/zh-CN.md"
+		"docs/zh-CN.md",
+		"spawn.ts"
 	],
 	"engines": {
 		"node": ">=22.19.0"
@@ -42,8 +36,7 @@
 		"access": "public"
 	},
 	"scripts": {
-		"test": "node --test test.mjs",
-		"prepack": "node build.mjs"
+		"test": "node --test test.mjs"
 	},
 	"type": "module"
 }

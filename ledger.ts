@@ -5,10 +5,6 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 
-export const globalBoot = (() => {
-	try { return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(); }
-	catch { return ""; }
-})();
 export const root = process.env.PI_SCHEDULE_DIR || join(homedir(), ".pi", "agent", "scheduled-prompts");
 mkdirSync(root, { recursive: true, mode: 0o700 });
 export const db = new DatabaseSync(join(root, "tasks.sqlite"));
@@ -24,7 +20,6 @@ db.exec(`
  CREATE TABLE IF NOT EXISTS run_children(token TEXT PRIMARY KEY, pid INTEGER NOT NULL);
  CREATE TRIGGER IF NOT EXISTS clear_run_child AFTER UPDATE OF ended ON runs WHEN NEW.ended IS NOT NULL
  BEGIN DELETE FROM run_children WHERE token=NEW.token; END;
- CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, data TEXT NOT NULL);
  PRAGMA busy_timeout=0;
 `);
 
@@ -125,8 +120,8 @@ export function finish(token: string, status: string, expected?: string) {
 // occurrence. Closing it in history shows the skip in /sched logs and keeps
 // other processes from claiming it later.
 export function skip(scope: string, id: string, due: number | null, reason: string) {
-	db.prepare("INSERT INTO runs VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING")
-		.run(randomUUID(), scope, id, due, Date.now(), Date.now(), process.pid, reason, 0);
+	return db.prepare("INSERT INTO runs VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING")
+		.run(randomUUID(), scope, id, due, Date.now(), Date.now(), process.pid, reason, 0).changes;
 }
 
 export function progress(token: string, status: string, owner = process.pid) {
@@ -173,6 +168,10 @@ export function history(scope: string, id: string, limit = 20, offset = 0) {
 	return db.prepare("SELECT token,due,started,ended,status FROM runs WHERE scope=? AND task=? ORDER BY rowid DESC LIMIT ? OFFSET ?")
 		.all(scope, id, limit, offset);
 }
+export function hasActiveRun(scope: string, id: string) {
+	recover(scope, id);
+	return !!db.prepare("SELECT 1 FROM runs WHERE scope=? AND task=? AND ended IS NULL").get(scope, id);
+}
 function recover(scope: string, id: string) {
 	if (pending.size) flushResults();
 	const prev = db.prepare(`SELECT token,owner,pid,status FROM runs LEFT JOIN run_children USING(token)
@@ -192,37 +191,16 @@ function recover(scope: string, id: string) {
 export function claim(
 	scope: string, id: string, due: number | null, seconds: number,
 	job?: Evidence,
-	transition?: { previous: string; next: string },
 ) {
 	recover(scope, id);
 	const token = randomUUID();
-	const rule = transition ? snapshot(job?.verify, job?.cwd ?? process.cwd())
-		: job?.verify ? JSON.stringify({pending:true, verify:job.verify, cwd:job.cwd}) : "";
+	const rule = job?.verify ? JSON.stringify({pending:true, verify:job.verify, cwd:job.cwd}) : "";
 	db.exec("BEGIN IMMEDIATE");
 	try {
-		// Commit the job cursor, its run and its evidence snapshot together.
-		// A concurrent edit invalidates this worker's copy of the schedule.
-		if (transition) {
-			const updated = db.prepare("UPDATE jobs SET data=? WHERE id=? AND data=?")
-				.run(transition.next, id, transition.previous);
-			if (!updated.changes) {
-				db.exec("ROLLBACK");
-				return;
-			}
-		}
 		const change = db.prepare("INSERT INTO runs VALUES(?,?,?,?,?,NULL,?,?,?) ON CONFLICT DO NOTHING")
 			.run(token, scope, id, due, Date.now(), process.pid, "已提交", seconds);
 		if (change.changes) {
-			db.prepare("INSERT INTO checks VALUES(?,?,?)").run(token,rule,globalBoot);
-		} else if (transition) {
-			// A previously committed occurrence may advance a stale cursor. A
-			// different active run must not consume this occurrence.
-			const duplicate = due != null && db.prepare("SELECT 1 FROM runs WHERE scope=? AND task=? AND due=?")
-				.get(scope, id, due);
-			if (!duplicate) {
-				db.exec("ROLLBACK");
-				return;
-			}
+			db.prepare("INSERT INTO checks VALUES(?,?,?)").run(token,rule,"");
 		}
 		db.exec("COMMIT");
 		return change.changes ? token : undefined;

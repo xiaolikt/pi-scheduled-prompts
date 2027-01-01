@@ -18,8 +18,7 @@ export interface Sched {
 	id: string;
 	spec: string;
 	prompt: string;
-	mode: "inject" | "spawn" | "background";
-	manual?: boolean;
+	mode: "inject" | "spawn";
 	cwd: string;
 	paused: boolean;
 	removed: boolean;

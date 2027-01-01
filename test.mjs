@@ -245,23 +245,6 @@ test("two processes cannot claim the same occurrence or overlap", async () => {
 	finish(token,"ok");
 });
 
-test("isolated worker times out and preserves result", {skip:process.platform !== "linux"}, async () => {
-	const {saveJob, jobs, worker} = await import("./background.ts");
-	const {history,root} = await import("./ledger.ts");
-	const old = process.env.PATH;
-	writeFileSync(join(root,"pi"),"#!/bin/sh\nexec /bin/sleep 30\n",{mode:0o700});
-	process.env.PATH = root;
-	try {
-		saveJob({id:"btest", mode:"background", cwd:root, spec:new Date(Date.now()-100).toISOString(),
-			prompt:"dummy",nextAt:Date.now()-100,timeoutSeconds:1});
-		await worker("btest");
-		assert.equal(history("background","btest")[0].status,"执行超时");
-	} finally {
-		process.env.PATH=old;
-		saveJob({...jobs().find(j=>j.id==="btest"),removed:true});
-	}
-});
-
 test("injection timeout starts only on matching user message", async t => {
 	const h = await setup(t);
 	let aborted = 0;
@@ -326,68 +309,6 @@ test("independent checker exit status and append-only evidence", async () => {
 	assert.match(verify(log,root,"x",Date.now()),/通过/);
 });
 
-test("boot restore selects only runnable jobs and closes prior boot runs",async () => {
-	const {restore}=await import("./restore.ts");
-	const {saveJob,jobs}=await import("./background.ts");
-	const {db,claim,history,globalBoot}=await import("./ledger.ts");
-	for (const [id,paused,nextAt] of [["b1",false,123],["b2",true,123],["b3",false,null]]) saveJob({id,paused,nextAt});
-	const token=claim("background","b1",1,0);
-	db.prepare("UPDATE checks SET boot='previous' WHERE token=?").run(token);
-	const restored=[];
-	restore(id=>restored.push(id));
-	assert.deepEqual(restored,["b1"]);
-	if(globalBoot) assert.match(history("background","b1")[0].status,/系统重启/);
-	for(const id of ["b1","b2","b3"]) saveJob({...jobs().find(j=>j.id===id),removed:true});
-});
-
-test("run and evidence write errors roll back the cursor; restart executes once", async () => {
-	const {db, root, history} = await import("./ledger.ts");
-	const {saveJob, jobs, worker} = await import("./background.ts");
-	const previousPath = process.env.PATH;
-	const id = "brollback";
-	const at = Date.now() - 100;
-	const dir = mkdtempSync(join(root,"rollback-"));
-	writeFileSync(join(dir,"pi"),'#!/bin/sh\necho run >> count\n',{mode:0o700});
-	process.env.PATH = dir;
-	try {
-		saveJob({id, mode:"background", cwd:dir, spec:new Date(at).toISOString(), nextAt:at, prompt:"test"});
-		for (const table of ["runs","checks"]) {
-			db.exec(`CREATE TEMP TRIGGER write_error BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT,'write failed'); END`);
-			try { await assert.rejects(worker(id), /write failed/); }
-			finally { db.exec("DROP TRIGGER write_error"); }
-			assert.equal(jobs().find(j=>j.id===id).nextAt, at);
-			assert.equal(history("background",id).length,0);
-		}
-		await worker(id);
-		await worker(id);
-		assert.equal(readFileSync(join(dir,"count"),"utf8"),"run\n");
-		assert.equal(jobs().find(j=>j.id===id).nextAt,null);
-		assert.equal(history("background",id).length,1);
-	} finally {
-		process.env.PATH=previousPath;
-		saveJob({...jobs().find(j=>j.id===id),removed:true});
-	}
-});
-
-test("a busy task or stale worker cannot consume a pending one-shot",async () => {
-	const {claim, finish, db} = await import("./ledger.ts");
-	const {saveJob, jobs} = await import("./background.ts");
-	const id = "bbusy";
-	const get = () => db.prepare("SELECT data FROM jobs WHERE id=?").get(id).data;
-	saveJob({id,nextAt:123});
-	const previous = get();
-	const next = JSON.stringify({id,nextAt:null});
-	const active = claim("background",id,null,0);
-	assert.ok(active);
-	assert.equal(claim("background",id,123,0,undefined,{previous,next}), undefined);
-	assert.equal(get(),previous);
-	finish(active,"done");
-	saveJob({...jobs().find(j=>j.id===id),nextAt:456});
-	assert.equal(claim("background",id,123,0,undefined,{previous,next}), undefined);
-	assert.equal(JSON.parse(get()).nextAt,456);
-	saveJob({...jobs().find(j=>j.id===id),removed:true});
-});
-
 test("metadata-only changes and identical rewrites never validate stale evidence", async () => {
 	const {snapshot, verify} = await import("./verify.ts");
 	const {root} = await import("./ledger.ts");
@@ -418,11 +339,11 @@ test("a longer replacement is searched from byte zero, append checks only new by
 });
 
 test("timeout kills a TERM-resistant descendant after its leader exits", {skip:process.platform!=="linux",timeout:12000},async () => {
-	const {runPi} = await import("./background.ts");
+	const {runPi} = await import("./spawn.ts");
 	const {claim,finish,root} = await import("./ledger.ts");
 	const dir = mkdtempSync(join(root,"process-"));
 	const old = process.env.PATH;
-	const token = claim("background","bgroup",1,1);
+	const token = claim("spawn","bgroup",1,1);
 	writeFileSync(join(dir,"pi"),`#!/bin/sh
 trap 'echo exited > leader; exit 0' TERM
 ( trap '' TERM; exec /bin/sleep 25 ) &
@@ -437,7 +358,7 @@ wait
 		} catch {return false;}
 	};
 	try {
-		const result = await runPi({id:"bgroup",mode:"background",cwd:dir,timeoutSeconds:1,prompt:"test"},token);
+		const result = await runPi({id:"bgroup",mode:"spawn",cwd:dir,timeoutSeconds:1,prompt:"test"},token);
 		assert.equal(result,"执行超时");
 		assert.equal(readFileSync(join(dir,"leader"),"utf8").trim(),"exited");
 		assert.ok(Number(readFileSync(join(dir,"descendant"),"utf8"))>1);
@@ -597,25 +518,6 @@ test("Herdr refreshes the baseline in the receiving session", async t=>{
 	assert.match((await h.tool("logs",{id:"s1"})).runs[0].status,/验收失败/);
 });
 
-test("stale background edits, deletes and launch rollbacks cannot overwrite newer data",async ()=>{
-	const {saveJob,jobs}=await import("./background.ts");
-	const id="bconflict";
-	const read=()=>jobs().find(j=>j.id===id);
-	const rollbackCreate=saveJob({id,mode:"background",prompt:"initial",paused:true});
-	const old=read();
-	const rollbackUpdate=saveJob({...read(),prompt:"changed"});
-	assert.throws(()=>saveJob({...old,removed:true}),/已被修改或删除/);
-	assert.throws(()=>saveJob({...old,prompt:"stale"}),/已被修改或删除/);
-	saveJob({...read(),prompt:"latest"});
-	rollbackCreate();
-	rollbackUpdate();
-	assert.equal(read().prompt,"latest");
-	const stale=read();
-	saveJob({...read(),removed:true});
-	assert.throws(()=>saveJob({...stale,paused:false}),/已被修改或删除/);
-	assert.equal(read(),undefined);
-});
-
 test("timeout aborts even if the status update fails and agent_end arrives later",async t=>{
 	const h=await setup(t);
 	const {db}=await import("./ledger.ts");
@@ -633,17 +535,17 @@ test("timeout aborts even if the status update fails and agent_end arrives later
 	assert.equal(h.last().result,"执行超时");
 });
 
-test("a failed spawn progress write cannot crash the worker or disable its timeout", {skip:process.platform!=="linux"},async()=>{
-	const {runPi}=await import("./background.ts");
+test("a failed spawn progress write cannot crash the child launcher or disable its timeout", {skip:process.platform!=="linux"},async()=>{
+	const {runPi}=await import("./spawn.ts");
 	const {root,db,claim,finish}=await import("./ledger.ts");
 	const dir=mkdtempSync(join(root,"spawn-fault-"));
 	writeFileSync(join(dir,"pi"),"#!/bin/sh\nexec /bin/sleep 12\n",{mode:0o700});
-	const token=claim("background","bfault",1,1);
+	const token=claim("spawn","bfault",1,1);
 	const old=process.env.PATH;
 	process.env.PATH=dir;
 	db.exec("CREATE TEMP TRIGGER reject_spawn BEFORE UPDATE OF status ON runs WHEN NEW.status='后台运行中' BEGIN SELECT RAISE(ABORT,'spawn write failure'); END");
 	try {
-		const result=await runPi({id:"bfault",mode:"background",cwd:dir,prompt:"test",timeoutSeconds:1},token);
+		const result=await runPi({id:"bfault",mode:"spawn",cwd:dir,prompt:"test",timeoutSeconds:1},token);
 		assert.equal(result,"执行超时");
 	} finally {
 		process.env.PATH=old;
@@ -676,21 +578,6 @@ test("late authoritative completion can repair an orphan result but cannot repla
 	finish(token,"已完成");
 	finish(token,"不应覆盖");
 	assert.equal(history("late","s1")[0].status,"已完成");
-});
-
-test("restoring after process exit replays the result without running the job",async()=>{
-	const {spawnSync}=await import("node:child_process");
-	const {restore}=await import("./restore.ts");
-	const {history}=await import("./ledger.ts");
-	const child=spawnSync(process.execPath,["--input-type=module","-e",`
-		import {db,claim,finish} from "./ledger.ts";
-		const token=claim("lost","s1",2,0);
-		db.exec("CREATE TEMP TRIGGER fail BEFORE UPDATE OF ended ON runs BEGIN SELECT RAISE(ABORT,'fault'); END");
-		finish(token,"进程退出前的真实结果");
-	`],{encoding:"utf8"});
-	assert.equal(child.status,0,child.stderr);
-	restore(()=>assert.fail("unexpected task"));
-	assert.equal(history("lost","s1")[0].status,"进程退出前的真实结果");
 });
 
 test("removing a queued task closes history and no longer makes a new task look busy",async t=>{
@@ -794,34 +681,6 @@ test("Herdr timeout survives failed start registration, and handoff cannot be re
 	assert.equal(aborted,1);
 });
 
-test("background worker waits asynchronously for a write lock without dropping a one-shot", {skip:process.platform!=="linux"},async()=>{
-	const {DatabaseSync}=await import("node:sqlite");
-	const {root,history}=await import("./ledger.ts");
-	const {saveJob,worker,jobs}=await import("./background.ts");
-	const writer=new DatabaseSync(join(root,"tasks.sqlite"));
-	const id="blockretry";
-	const at=Date.now()-100;
-	const dir=mkdtempSync(join(root,"worker-lock-"));
-	writeFileSync(join(dir,"pi"),'#!/bin/sh\necho run >> count\n',{mode:0o700});
-	const old=process.env.PATH;
-	process.env.PATH=dir;
-	saveJob({id,mode:"background",spec:new Date(at).toISOString(),cwd:dir,nextAt:at,prompt:"test"});
-	try {
-		writer.exec("BEGIN IMMEDIATE");
-		const running=worker(id);
-		await wait(150);
-		assert.equal(history("background",id).length,0);
-		writer.exec("ROLLBACK");
-		await running;
-		assert.equal(history("background",id).length,1);
-		assert.equal(readFileSync(join(dir,"count"),"utf8"),"run\n");
-	} finally {
-		writer.close();
-		process.env.PATH=old;
-		saveJob({...jobs().find(j=>j.id===id),removed:true});
-	}
-});
-
 test("a consumed Herdr handoff prevents a second launch after a late CLI failure",async t=>{
 	const h=await setup(t,{async exec(_,args){
 		h.events.message_start({message:{role:"user",content:args.at(-1)}});
@@ -874,56 +733,38 @@ test("a busy database still shows the overlap in the session entry",async t=>{
 	assert.equal((await h.tool("logs",{id:"s1"})).runs.length,1);
 });
 
-test("pausing a background job cancels a manual run that has not started",async t=>{
-	const {saveJob,jobs}=await import("./background.ts");
-	const id="bmanual";
-	const nextAt=Date.now()+3600000;
-	saveJob({id,mode:"background",spec:"1h",prompt:"manual",cwd:process.cwd(),paused:true,manual:true,nextAt});
-	try {
-		const h=await setup(t);
-		assert.equal(jobs().find(j=>j.id===id).manual,true);
-		const {message}=await h.tool("manage",{action:"pause",id});
-		assert.match(message,/已暂停: bmanual/);
-		const job=jobs().find(j=>j.id===id);
-		assert.equal(job.paused,true);
-		assert.equal(job.manual,false);
-		assert.equal(job.nextAt,nextAt);
-	} finally {saveJob({...jobs().find(j=>j.id===id),removed:true});}
+
+test("removed background mode never silently creates a session task", async t => {
+	const h = await setup(t);
+	await assert.rejects(async () => h.tool("create", {mode:"background",spec:"1h",prompt:"test"}), /未知执行模式/);
+	await h.command("background 1h -- test");
+	assert.deepEqual((await h.tool("list")).tasks, []);
 });
 
-test("a lost systemd-run race does not roll back the edit that asked for a worker",async()=>{
-	const {startWorker}=await import("./background.ts");
-	const {root}=await import("./ledger.ts");
-	const dir=mkdtempSync(join(root,"systemd-"));
-	const old=process.env.PATH;
-	writeFileSync(join(dir,"systemctl"),`#!/bin/sh
-if [ "$2" = is-active ]; then [ -e "${dir}/launched" ] && exit 0; exit 3; fi
-exit 0
-`,{mode:0o700});
-	writeFileSync(join(dir,"systemd-run"),`#!/bin/sh
-touch "${dir}/launched"
-echo "Failed to start unit: Unit pi-schedule-brace.service already exists." >&2
-exit 1
-`,{mode:0o700});
-	process.env.PATH=dir+":"+old;
-	try { startWorker("brace"); }
-	finally {process.env.PATH=old;rmSync(dir,{recursive:true,force:true});}
+test("a skip does not make the active run editable", async t => {
+	const h = await setup(t);
+	await h.command("add 1m -- periodic");
+	h.at(60000);
+	h.events.message_start({message:{role:"user", content:h.sent[0]}});
+	h.at(120000);
+	await assert.rejects(h.tool("edit", {id:"s1", prompt:"replacement"}), /执行中/);
+	h.events.agent_end({messages:[{role:"assistant",stopReason:"stop"}]});
+	await h.tool("edit", {id:"s1", prompt:"replacement"});
 });
 
-test("the restore installer warns when lingering is off",async()=>{
-	const {spawnSync}=await import("node:child_process");
-	const dir=mkdtempSync(join(tmpdir(),"install-"));
-	const {PATH,XDG_CONFIG_HOME}=process.env;
-	writeFileSync(join(dir,"loginctl"),'#!/bin/sh\necho "Linger=$LINGER"',{mode:0o700});
-	writeFileSync(join(dir,"systemctl"),"#!/bin/sh\nexit 0\n",{mode:0o700});
-	const install=(linger)=>spawnSync("bash",["install-restore.sh"],{encoding:"utf8",env:{...process.env,PATH:dir+":"+PATH,XDG_CONFIG_HOME:dir,LINGER:linger}});
-	const warn=install("no");
-	try {
-		assert.equal(warn.status,0,warn.stderr);
-		assert.match(warn.stderr,/lingering is off/);
-		assert.match(warn.stderr,/loginctl enable-linger/);
-		const quiet=install("yes");
-		assert.equal(quiet.status,0,quiet.stderr);
-		assert.doesNotMatch(quiet.stderr,/lingering/);
-	} finally {Object.assign(process.env,{PATH,XDG_CONFIG_HOME});rmSync(dir,{recursive:true,force:true});}
+test("overlap with a different scheduler survives reopening the session", async t => {
+	const h = await setup(t);
+	const {claim, finish} = await import("./ledger.ts");
+	await h.command("add 1m -- periodic");
+	const scope = h.ctx.sessionManager.getSessionId() + "/" + h.last().uid;
+	const token = claim(scope, "s1", null, 0);
+	assert.ok(token);
+	h.at(60000);
+	finish(token, "done");
+	await h.events.session_start({}, h.ctx);
+	assert.equal(h.sent.length, 0);
+	assert.equal(h.last().nextAt, h.start + 120000);
+	assert.match((await h.tool("logs", {id:"s1"})).runs[0].status, /本次跳过/);
+	h.at(120000);
+	assert.equal(h.sent.length, 1);
 });
